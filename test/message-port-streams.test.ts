@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { MessageChannel, Worker } from 'node:worker_threads'
 
-import { MessagePortReadable, MessagePortWritable } from '../src/message-port-streams.ts'
+import { MessagePortReadable, MessagePortWritable, toOwnedBuffer } from '../src/message-port-streams.ts'
 import { workerURL } from './helper.ts'
 
 test('MessagePortWritable writes to MessagePortReadable', async () => {
@@ -81,6 +81,74 @@ test('MessagePortWritable batches corked writes', async () => {
   await once(readable, 'end')
 
   deepStrictEqual(Buffer.concat(chunks), Buffer.from('Hello, batched World!'))
+})
+
+test('MessagePortWritable sends pooled chunks as one exact-size buffer', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  // Buffer.from(string) allocates small buffers from the shared Buffer pool.
+  const first = Buffer.from('Hello, ')
+  const second = Buffer.from('World!')
+
+  strictEqual(first.buffer.byteLength > first.byteLength, true)
+
+  writable.cork()
+  writable.write(first)
+  writable.write(second)
+  writable.uncork()
+
+  const [message] = await once(channel.port1, 'message')
+
+  strictEqual(message.chunks.length, 1)
+  strictEqual(message.chunks[0].buffer.byteLength, first.byteLength + second.byteLength)
+  deepStrictEqual(Buffer.from(message.chunks[0]), Buffer.from('Hello, World!'))
+  // The pool must not be detached by the transfer.
+  deepStrictEqual(first, Buffer.from('Hello, '))
+  deepStrictEqual(second, Buffer.from('World!'))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('MessagePortWritable does not detach chunks that own their memory', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const chunk = Buffer.alloc(16, 'a')
+
+  strictEqual(chunk.buffer.byteLength, chunk.byteLength)
+
+  writable.write(chunk)
+
+  const [message] = await once(channel.port1, 'message')
+
+  strictEqual(message.chunks.length, 1)
+  strictEqual(message.chunks[0].buffer.byteLength, 16)
+  deepStrictEqual(Buffer.from(message.chunks[0]), chunk)
+  strictEqual(chunk.byteLength, 16)
+  deepStrictEqual(chunk, Buffer.alloc(16, 'a'))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('toOwnedBuffer wraps exact-size chunks and copies partial views', () => {
+  const exact = new Uint8Array([1, 2, 3])
+  const wrapped = toOwnedBuffer(exact)
+
+  strictEqual(Buffer.isBuffer(wrapped), true)
+  strictEqual(wrapped.buffer, exact.buffer)
+
+  const buffer = Buffer.alloc(4, 1)
+  strictEqual(toOwnedBuffer(buffer), buffer)
+
+  const view = new Uint8Array(new ArrayBuffer(64), 8, 4).fill(7)
+  const copied = toOwnedBuffer(view)
+
+  strictEqual(copied.buffer === view.buffer, false)
+  deepStrictEqual(copied, Buffer.from([7, 7, 7, 7]))
+  deepStrictEqual(toOwnedBuffer('hello'), Buffer.from('hello'))
 })
 
 test('MessagePortReadable receives data written before reading starts', async () => {

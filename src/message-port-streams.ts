@@ -18,6 +18,46 @@ function postControl (port: MessagePort, control: StreamControl): void {
   }
 }
 
+function ownsBackingStore (chunk: Uint8Array): boolean {
+  return chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.byteLength
+}
+
+// postMessage() clones the whole backing ArrayBuffer of a view, so a small
+// Buffer allocated from the Buffer pool costs a full pool slab on the other
+// side. Those ArrayBuffers are external memory for V8, and enough of them
+// force major GCs. Chunks that are views over a larger ArrayBuffer are
+// therefore copied into a single exact-size one, which is then transferred.
+function postChunks (port: MessagePort, chunks: unknown[]): void {
+  let total = 0
+  let pack = false
+
+  for (const chunk of chunks) {
+    if (!(chunk instanceof Uint8Array)) {
+      port.postMessage({ chunks })
+      return
+    }
+
+    total += chunk.byteLength
+    pack ||= !ownsBackingStore(chunk)
+  }
+
+  if (!pack) {
+    // The clone is already exact-size. The chunks are not transferred, as
+    // they may still be referenced by whoever wrote them.
+    port.postMessage({ chunks })
+    return
+  }
+
+  const packed = Buffer.allocUnsafeSlow(total)
+  let offset = 0
+  for (const chunk of chunks as Uint8Array[]) {
+    packed.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  port.postMessage({ chunks: [packed] }, [packed.buffer as ArrayBuffer])
+}
+
 export class MessagePortWritable extends Writable {
   messagePort: MessagePort
   #callback: ((error?: Error | null) => void) | null
@@ -48,12 +88,12 @@ export class MessagePortWritable extends Writable {
   }
 
   _write (chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: [chunk] })
+    postChunks(this.messagePort, [chunk])
     this.#callback = callback
   }
 
   _writev (chunks: Array<{ chunk: unknown }>, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: chunks.map(({ chunk }) => chunk) })
+    postChunks(this.messagePort, chunks.map(({ chunk }) => chunk))
     this.#callback = callback
   }
 
@@ -90,6 +130,17 @@ export function toBufferChunk (chunk: unknown): Buffer | string {
   }
 
   return Buffer.from(chunk as ArrayBuffer)
+}
+
+// Returns a Buffer that does not keep more memory alive than its own bytes:
+// a chunk that owns its backing ArrayBuffer is wrapped without copying, while
+// a view over a larger one is copied out of it.
+export function toOwnedBuffer (chunk: unknown): Buffer {
+  if (chunk instanceof Uint8Array && ownsBackingStore(chunk)) {
+    return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, 0, chunk.byteLength)
+  }
+
+  return Buffer.from(chunk as Uint8Array)
 }
 
 export class MessagePortDuplex extends Duplex {
@@ -139,12 +190,12 @@ export class MessagePortDuplex extends Duplex {
   }
 
   _write (chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: [chunk] })
+    postChunks(this.messagePort, [chunk])
     this.#callback = callback
   }
 
   _writev (chunks: Array<{ chunk: unknown }>, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: chunks.map(({ chunk }) => chunk) })
+    postChunks(this.messagePort, chunks.map(({ chunk }) => chunk))
     this.#callback = callback
   }
 

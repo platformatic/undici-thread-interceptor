@@ -22,7 +22,13 @@ import {
   type ParsedRequestHead,
   type ParsedResponseHead
 } from './http-head-parser.ts'
-import { MessagePortDuplex, MessagePortReadable, MessagePortWritable, toBufferChunk } from './message-port-streams.ts'
+import {
+  MessagePortDuplex,
+  MessagePortReadable,
+  MessagePortWritable,
+  toBufferChunk,
+  toOwnedBuffer
+} from './message-port-streams.ts'
 import {
   Message,
   type CoordinatorConnectMessage,
@@ -1466,7 +1472,7 @@ export class Interceptor {
 
       body.on('data', chunk => {
         try {
-          pending.handler.onResponseData?.(pending.controller as any, Buffer.from(chunk))
+          pending.handler.onResponseData?.(pending.controller as any, toOwnedBuffer(chunk))
         } catch (error) {
           response.bodyPort?.close()
           this.#publishRequestError(pending.request, pending.context, error as Error)
