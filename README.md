@@ -378,7 +378,7 @@ Unlike the other hooks it is a single function rather than a list of them. It re
 
 - `targets`: the threads which are ready to serve the hostname, in round-robin order. The first one is the thread the request would go to without the hook. Each target has:
   - `threadId`: the id of the worker thread.
-  - `inflight`: how many requests the current thread sent to that target which are still waiting for their response to start. It only accounts for the requests of the current thread, as each thread has its own interceptor.
+  - `inflight`: how many requests the current thread sent to that target which have not completed yet. A request stops counting when its response body ends or when it fails, so a response which is still being streamed counts for as long as it lasts, including long-lived ones such as server-sent events. It only accounts for the requests of the current thread, as each thread has its own interceptor.
 - `hostname`: the lower-case hostname of the request.
 - `opts`: the options of the request, as received by the dispatcher.
 

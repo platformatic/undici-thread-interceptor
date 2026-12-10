@@ -15,6 +15,22 @@ function startWorker (t, fixture, workerData) {
   return worker
 }
 
+// Routes myserver.local to a worker serving test/fixtures/network.js, over a MessagePort
+// or to its network address, and returns an agent which uses the selectTarget hook
+async function routeToNetworkFixture (t, network, selectTarget) {
+  const worker = startWorker(t, 'network.js', { network })
+  const interceptor = createThreadInterceptor({ domain: '.local', selectTarget })
+  const routed = interceptor.route('myserver', worker)
+
+  if (network) {
+    // Wait for the worker to advertise its address
+    await once(worker, 'message')
+  }
+
+  await routed
+  return new Agent().compose(interceptor)
+}
+
 async function whoami (agent) {
   const { body } = await request('http://myserver.local/whoami', { dispatcher: agent })
   const { threadId } = await body.json()
@@ -177,23 +193,11 @@ test('selectTarget - is not called when no target is ready', async t => {
 })
 
 test('selectTarget - counts the inflight requests sent to a network address', async t => {
-  const worker = startWorker(t, 'network.js', { network: true })
   const inflight = []
-
-  const interceptor = createThreadInterceptor({
-    domain: '.local',
-    selectTarget (targets) {
-      inflight.push(targets[0].inflight)
-      return targets[0]
-    }
+  const agent = await routeToNetworkFixture(t, true, targets => {
+    inflight.push(targets[0].inflight)
+    return targets[0]
   })
-  const routed = interceptor.route('myserver', worker)
-
-  // Wait for the worker to advertise its address
-  await once(worker, 'message')
-  await routed
-
-  const agent = new Agent().compose(interceptor)
 
   const responses = await Promise.all([
     request('http://myserver.local', { dispatcher: agent }),
@@ -211,22 +215,11 @@ test('selectTarget - counts the inflight requests sent to a network address', as
 })
 
 test('selectTarget - stops counting a request sent to a network address when it fails', async t => {
-  const worker = startWorker(t, 'network.js', { network: true })
   const inflight = []
-
-  const interceptor = createThreadInterceptor({
-    domain: '.local',
-    selectTarget (targets) {
-      inflight.push(targets[0].inflight)
-      return targets[0]
-    }
+  const agent = await routeToNetworkFixture(t, true, targets => {
+    inflight.push(targets[0].inflight)
+    return targets[0]
   })
-  const routed = interceptor.route('myserver', worker)
-
-  await once(worker, 'message')
-  await routed
-
-  const agent = new Agent().compose(interceptor)
   const controller = new AbortController()
   const aborted = request('http://myserver.local', { dispatcher: agent, signal: controller.signal })
 
@@ -235,6 +228,80 @@ test('selectTarget - stops counting a request sent to a network address when it 
 
   const { body } = await request('http://myserver.local', { dispatcher: agent })
   deepStrictEqual(await body.json(), { via: 'network' })
+
+  deepStrictEqual(inflight, [0, 0])
+})
+
+for (const network of [false, true]) {
+  const via = network ? 'to a network address' : 'over a MessagePort'
+
+  test(`selectTarget - counts a request sent ${via} as inflight until its response ends`, async t => {
+    const inflight = []
+    const agent = await routeToNetworkFixture(t, network, targets => {
+      inflight.push(targets[0].inflight)
+      return targets[0]
+    })
+
+    const slow = await request('http://myserver.local/slow-end', { dispatcher: agent })
+
+    // The response of the request above has started, but its body has not ended yet
+    const { body } = await request('http://myserver.local', { dispatcher: agent })
+    deepStrictEqual(await body.json(), { via: network ? 'network' : 'thread' })
+
+    strictEqual(await slow.body.text(), 'hello world')
+
+    const { body: last } = await request('http://myserver.local', { dispatcher: agent })
+    await last.dump()
+
+    deepStrictEqual(inflight, [0, 1, 0])
+  })
+
+  test(`selectTarget - stops counting a request sent ${via} when its response body is aborted`, async t => {
+    const inflight = []
+    const agent = await routeToNetworkFixture(t, network, targets => {
+      inflight.push(targets[0].inflight)
+      return targets[0]
+    })
+
+    const controller = new AbortController()
+    const slow = await request('http://myserver.local/slow-end', { dispatcher: agent, signal: controller.signal })
+
+    controller.abort()
+    await rejects(slow.body.text(), { name: 'AbortError' })
+
+    const { body } = await request('http://myserver.local', { dispatcher: agent })
+    await body.dump()
+
+    deepStrictEqual(inflight, [0, 0])
+  })
+}
+
+test('selectTarget - stops counting a request sent over a MessagePort when it is aborted without a reason', async t => {
+  const inflight = []
+  const agent = await routeToNetworkFixture(t, false, targets => {
+    inflight.push(targets[0].inflight)
+    return targets[0]
+  })
+
+  // Without a reason the body is destroyed without an error, which never reaches the handler
+  await new Promise(resolve => {
+    agent.dispatch(
+      { origin: 'http://myserver.local', path: '/slow-end', method: 'GET' },
+      {
+        onRequestStart () {},
+        onResponseStart () {},
+        onResponseData (controller) {
+          controller.abort()
+          resolve()
+        },
+        onResponseEnd () {},
+        onResponseError () {}
+      }
+    )
+  })
+
+  const { body } = await request('http://myserver.local', { dispatcher: agent })
+  await body.dump()
 
   deepStrictEqual(inflight, [0, 0])
 })
