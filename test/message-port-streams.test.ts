@@ -1,11 +1,17 @@
 import { deepStrictEqual, strictEqual } from 'node:assert'
 import { once } from 'node:events'
-import { Readable } from 'node:stream'
+import { pipeline, Readable } from 'node:stream'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { MessageChannel, Worker } from 'node:worker_threads'
 
-import { MessagePortReadable, MessagePortWritable, toOwnedBuffer } from '../src/message-port-streams.ts'
+import {
+  MessagePortDuplex,
+  MessagePortReadable,
+  MessagePortWritable,
+  STREAM_WINDOW,
+  toOwnedBuffer
+} from '../src/message-port-streams.ts'
 import { workerURL } from './helper.ts'
 
 test('MessagePortWritable writes to MessagePortReadable', async () => {
@@ -218,4 +224,174 @@ test('MessagePortWritable.asTransferable streams body data to a worker', async (
     chunks.map(chunk => Buffer.from(chunk)),
     [Buffer.from('Hello, Worker!')]
   )
+})
+
+test('MessagePortWritable completes writes asynchronously and in order', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const messages: Array<{ chunks?: Uint8Array[] }> = []
+
+  channel.port1.on('message', message => messages.push(message))
+
+  let completed = 0
+  writable.write(Buffer.from('a'), () => completed++)
+  writable.write(Buffer.from('b'), () => completed++)
+  writable.write(Buffer.from('c'), () => completed++)
+
+  // Writes never complete synchronously.
+  strictEqual(completed, 0)
+  await sleep(50)
+
+  strictEqual(completed, 3)
+  // The first write goes out alone, and the stream batches the ones made
+  // while it was pending.
+  strictEqual(messages.length, 2)
+  deepStrictEqual(Buffer.concat(messages.flatMap(message => message.chunks!)), Buffer.from('abc'))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('MessagePortWritable stops after a window until credit is granted', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const chunk = Buffer.alloc(STREAM_WINDOW / 2)
+  let received = 0
+
+  channel.port1.on('message', message => {
+    for (const value of message.chunks ?? []) {
+      received += value.byteLength
+    }
+  })
+
+  let first = false
+  let second = false
+  let third = false
+  writable.write(chunk, () => { first = true })
+  await sleep(20)
+  strictEqual(first, true)
+
+  // This write uses up the window: it is sent, but it does not complete.
+  writable.write(chunk, () => { second = true })
+  await sleep(20)
+  strictEqual(received, STREAM_WINDOW)
+  strictEqual(second, false)
+
+  channel.port1.postMessage({ more: STREAM_WINDOW / 2 })
+  await sleep(20)
+  strictEqual(second, true)
+
+  writable.write(chunk, () => { third = true })
+  await sleep(20)
+  strictEqual(third, false)
+
+  // A consumer that reads the port directly resets the window.
+  channel.port1.postMessage({ more: true })
+  await sleep(20)
+  strictEqual(third, true)
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('MessagePortReadable grants credit as data is consumed', async () => {
+  const channel = new MessageChannel()
+  const readable = new MessagePortReadable({ port: channel.port1 })
+  const grants: number[] = []
+  let consumed = 0
+
+  channel.port2.on('message', message => {
+    if (message.more) {
+      grants.push(message.more)
+    }
+  })
+  readable.on('data', chunk => { consumed += chunk.length })
+
+  channel.port2.postMessage({ chunks: [Buffer.alloc(1024)] })
+  await sleep(20)
+
+  // Less than half a window was consumed: no message is sent back.
+  strictEqual(consumed, 1024)
+  deepStrictEqual(grants, [])
+
+  channel.port2.postMessage({ chunks: [Buffer.alloc(STREAM_WINDOW / 2)] })
+  await sleep(20)
+
+  deepStrictEqual(grants, [1024 + STREAM_WINDOW / 2])
+
+  channel.port2.postMessage({ fin: true })
+  await once(readable, 'end')
+})
+
+test('MessagePortWritable does not outrun a consumer that is not reading', async () => {
+  const channel = new MessageChannel()
+  const readable = new MessagePortReadable({ port: channel.port1 })
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const total = 4 * 1024 * 1024
+  let produced = 0
+
+  const source = new Readable({
+    read () {
+      if (produced >= total) {
+        this.push(null)
+        return
+      }
+
+      produced += 16384
+      this.push(Buffer.alloc(16384, 1))
+    }
+  })
+
+  pipeline(source, writable, () => {})
+  await sleep(100)
+
+  // One window in flight, plus what the two streams buffer on the way.
+  strictEqual(produced < 4 * STREAM_WINDOW, true)
+  strictEqual(readable.readableLength <= STREAM_WINDOW, true)
+
+  let received = 0
+  readable.on('data', chunk => { received += chunk.length })
+  await once(readable, 'end')
+
+  strictEqual(received, total)
+})
+
+test('MessagePortWritable sends accepted data before finishing on destroy', async () => {
+  const channel = new MessageChannel()
+  const readable = new MessagePortReadable({ port: channel.port1 })
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const chunks: Buffer[] = []
+
+  readable.on('data', chunk => chunks.push(Buffer.from(chunk)))
+  writable.write('accepted')
+  writable.destroy()
+  await once(readable, 'end')
+
+  deepStrictEqual(Buffer.concat(chunks), Buffer.from('accepted'))
+})
+
+test('MessagePortDuplex transfers more than a window in both directions', async () => {
+  const channel = new MessageChannel()
+  const left = new MessagePortDuplex({ port: channel.port1, allowHalfOpen: true })
+  const right = new MessagePortDuplex({ port: channel.port2, allowHalfOpen: true })
+  const payload = Buffer.alloc(10 * STREAM_WINDOW + 123, 7)
+
+  const collect = async (stream: MessagePortDuplex): Promise<Buffer> => {
+    const chunks: Buffer[] = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks)
+  }
+
+  const results = Promise.all([collect(left), collect(right)])
+  left.end(payload)
+  right.end(payload)
+
+  const [fromRight, fromLeft] = await results
+
+  strictEqual(fromRight.equals(payload), true)
+  strictEqual(fromLeft.equals(payload), true)
 })

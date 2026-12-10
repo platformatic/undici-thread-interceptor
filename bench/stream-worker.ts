@@ -19,6 +19,22 @@ new PerformanceObserver(list => {
 // Optional live heap, to mimic a real application: major GC cost scales with it.
 const ballast = Array.from({ length: Number(process.env.BALLAST_MB ?? 0) * 8000 }, (_, i) => ({ i, s: 'ballast-' + i, a: [i] }))
 
+// BENCH_DIAG=1 samples memory usage and sums the increases between samples, to
+// estimate how much external and on-heap memory is allocated per request.
+const allocated = { external: 0, arrayBuffers: 0, heapUsed: 0 }
+if (process.env.BENCH_DIAG) {
+  let last = process.memoryUsage()
+  setInterval(() => {
+    const now = process.memoryUsage()
+    for (const key of ['external', 'arrayBuffers', 'heapUsed'] as const) {
+      if (now[key] > last[key]) {
+        allocated[key] += now[key] - last[key]
+      }
+    }
+    last = now
+  }, 5).unref()
+}
+
 const app = Fastify()
 const filler = 'x'.repeat(1 << 20)
 
@@ -86,7 +102,8 @@ parentPort?.on('message', message => {
       cpu: process.threadCpuUsage(),
       gc: { ...gc },
       memory: process.memoryUsage(),
-      ballast: ballast.length
+      ballast: ballast.length,
+      allocated: { ...allocated }
     })
   }
 })

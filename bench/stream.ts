@@ -164,7 +164,14 @@ async function runChild (target: string, scenario: string): Promise<void> {
     'peak AB MB': Math.round(peakArrayBuffers / 1e6),
     'rss MB': Math.round(process.memoryUsage().rss / 1e6),
     'heap MB': Math.round(process.memoryUsage().heapUsed / 1e6),
-    ballast: ballast.length
+    ballast: ballast.length,
+    'wk AB MB': Math.round(after.worker.memory.arrayBuffers / 1e6),
+    'wk ext MB': Math.round(after.worker.memory.external / 1e6),
+    'wk heap MB': Math.round(after.worker.memory.heapUsed / 1e6),
+    'gw ext MB': Math.round(process.memoryUsage().external / 1e6),
+    'wk ext KB': Math.round((after.worker.allocated.external - before.worker.allocated.external) / n / 1024),
+    'wk AB KB': Math.round((after.worker.allocated.arrayBuffers - before.worker.allocated.arrayBuffers) / n / 1024),
+    'wk heap KB': Math.round((after.worker.allocated.heapUsed - before.worker.allocated.heapUsed) / n / 1024)
   })
 
   process.exit(0)
