@@ -34,8 +34,9 @@ This package provides a v2-only Undici interceptor that routes HTTP requests to 
 5. The interceptor checks the configured domain suffix and mesh domain.
 6. A ready server is selected with round-robin semantics.
 7. `allowTarget` hooks may reject selected targets; selection continues until one target is accepted or none remain.
-8. Thread-mode targets use a lazy peer `MessageChannel`; TCP targets dispatch directly to their address.
-9. Large or unknown-length bodies stream through transferable `MessagePort`s.
+8. With a `selectTarget` hook, all the accepted targets are collected instead and the hook chooses among them; each one exposes the requests in flight from this interceptor.
+9. Thread-mode targets use a lazy peer `MessageChannel`; TCP targets dispatch directly to their address.
+10. Large or unknown-length bodies stream through transferable `MessagePort`s.
 
 ### Public API
 

@@ -176,6 +176,18 @@ v2 uses round-robin target selection among available servers for a domain. The c
 
 If a selected target is denied by `allowTarget`, selection continues with the next available target. If all available targets are denied, the request fails with `NoAvailableTargetError`.
 
+The v1 `selectTarget(targets, hostname, opts)` hook is `selectTarget(req, targets, ctx)` in v2. The targets are the mesh servers, so they expose `serverId`, `metadata` and the other server properties in addition to `threadId` and `inflight`. As in v1, the first target is the round-robin choice and it is used when the hook does not return one of the targets.
+
+```js
+const interceptor = createInterceptor({
+  meshId: 'app',
+  domain: '.local',
+  selectTarget (req, targets) {
+    return targets.reduce((selected, target) => (target.inflight < selected.inflight ? target : selected))
+  }
+})
+```
+
 ## Access Control And Target Hooks
 
 v1 hook names and semantics are not preserved as aliases.
@@ -202,6 +214,7 @@ Interceptor hooks:
 
 - `onRequest(req, ctx)`
 - `allowTarget(req, target, ctx)`
+- `selectTarget(req, targets, ctx)`, a single function
 - `onResponse(req, res, ctx)`
 - `onResponseEnd(req, res, ctx)`
 - `onError(req, res, ctx, error)`

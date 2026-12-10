@@ -90,6 +90,15 @@ export async function executeWithTimeout<T> (
   })
 }
 
+function validateHook (fn: unknown): void {
+  if (typeof fn !== 'function') {
+    throw new Error(`Expected a function, got ${typeof fn}`)
+  }
+  if (fn.constructor.name === 'AsyncFunction') {
+    throw new Error('Async hooks are not supported')
+  }
+}
+
 export function normalizeHooks<T extends (...args: any[]) => unknown> (hook: Hooks<T> | undefined): T[] {
   if (hook === undefined) {
     return []
@@ -97,15 +106,19 @@ export function normalizeHooks<T extends (...args: any[]) => unknown> (hook: Hoo
 
   const hooks = Array.isArray(hook) ? hook : [hook]
   for (const fn of hooks) {
-    if (typeof fn !== 'function') {
-      throw new Error(`Expected a function, got ${typeof fn}`)
-    }
-    if (fn.constructor.name === 'AsyncFunction') {
-      throw new Error('Async hooks are not supported')
-    }
+    validateHook(fn)
   }
 
   return hooks
+}
+
+// For the hooks which only accept a single function
+export function normalizeHook<T extends (...args: any[]) => unknown> (hook: T | undefined): T | undefined {
+  if (hook !== undefined) {
+    validateHook(hook)
+  }
+
+  return hook
 }
 
 export function runHooks<T extends (...args: any[]) => unknown> (hooks: T[], ...args: Parameters<T>): void {

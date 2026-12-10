@@ -39,6 +39,7 @@ import {
   createId,
   executeWithTimeout,
   kTimeout,
+  normalizeHook,
   normalizeHooks,
   normalizeOrigin,
   runHooks,
@@ -46,6 +47,18 @@ import {
   sendThreadMessage,
   type Hooks
 } from './utils.ts'
+
+// A server which can receive a request, as seen by the selectTarget hook
+export type SelectableTarget = MeshServer & {
+  // Requests sent by this interceptor to the server whose response has not ended yet
+  readonly inflight: number
+}
+
+export type SelectTargetHook = (
+  req: any,
+  targets: SelectableTarget[],
+  ctx: Record<PropertyKey, unknown>
+) => SelectableTarget | null | undefined | void
 
 export interface InterceptorOptions {
   meshId: string
@@ -57,6 +70,7 @@ export interface InterceptorOptions {
   metadata?: unknown
   onRequest?: Hooks<(req: any, ctx: Record<PropertyKey, unknown>) => void>
   allowTarget?: Hooks<(req: any, target: MeshServer, ctx: Record<PropertyKey, unknown>) => boolean | void>
+  selectTarget?: SelectTargetHook
   onResponse?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>) => void>
   onResponseEnd?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>) => void>
   onError?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>, error: Error) => void>
@@ -84,6 +98,10 @@ export interface InterceptorFunction extends Dispatcher.DispatcherComposeInterce
 type Dispatch = Dispatcher.Dispatch
 type DispatchOptions = Dispatcher.DispatchOptions
 type DispatchHandler = Dispatcher.DispatchHandler
+
+interface TargetLoad {
+  inflight: number
+}
 
 interface PendingRequest {
   request: DispatchOptions
@@ -211,6 +229,15 @@ function respondInBand (port: MessagePort, statusCode: number, statusMessage: st
   setImmediate(() => port.close())
 }
 
+function noop (): void {}
+
+function createTarget (server: MeshServer, load: TargetLoad): SelectableTarget {
+  return Object.defineProperty({ ...server }, 'inflight', {
+    enumerable: true,
+    get: () => load.inflight
+  }) as SelectableTarget
+}
+
 function isStreamBody (body: unknown): body is Readable {
   return (
     typeof (body as Readable)?.pipe === 'function' ||
@@ -228,11 +255,18 @@ export class Interceptor {
 
   #options: InterceptorOptions
   #hooks: InterceptorHooks
+  #selectTarget?: SelectTargetHook
   #domain?: string
   #connectTimeout: number
   #port: MessagePort
   #mesh: Mesh | null
   #cursors: Map<string, number>
+  // The in-flight requests of each server, by server id. Requests hold their entry, so one can be dropped at any time.
+  #loads = new Map<string, TargetLoad>()
+  // What the selectTarget hook receives. The map is rebuilt for each mesh snapshot, the lists for each request.
+  #targets = new Map<string, SelectableTarget>()
+  #candidateServers: MeshServer[] = []
+  #candidateTargets: SelectableTarget[] = []
   #peers: Map<string, Peer>
   #requestId: () => string
   #closed: boolean
@@ -254,6 +288,7 @@ export class Interceptor {
       onResponseEnd: normalizeHooks(options.onResponseEnd),
       onError: normalizeHooks(options.onError)
     }
+    this.#selectTarget = normalizeHook(options.selectTarget)
     this.interceptorId = options.interceptorId ?? createId()
     this.#domain = options.domain?.toLowerCase()
     this.#connectTimeout = options.connectTimeout ?? 5000
@@ -501,6 +536,12 @@ export class Interceptor {
       this.#retireStalePeers(this.#mesh, message.mesh)
       this.#mesh = message.mesh
       this.#cursors.clear()
+      this.#targets.clear()
+      for (const serverId of this.#loads.keys()) {
+        if (!message.mesh.servers[serverId]) {
+          this.#loads.delete(serverId)
+        }
+      }
     }
 
     if (message.operationId) {
@@ -554,6 +595,7 @@ export class Interceptor {
 
     requests.add(promise)
     this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
     let completed = false
     const complete = (): void => {
       if (completed) {
@@ -561,6 +603,7 @@ export class Interceptor {
       }
 
       completed = true
+      untrack()
       requests.delete(promise)
       if (requests.size === 0) {
         this.#activeTcpRequests.delete(server.serverId)
@@ -622,22 +665,87 @@ export class Interceptor {
     needsUpgrade = false
   ): MeshServer | null {
     const cursor = this.#cursors.get(origin) ?? Math.floor(Math.random() * serverIds.length)
+    const selectTarget = this.#selectTarget
+    const servers = this.#candidateServers
+    const targets = this.#candidateTargets
+    servers.length = 0
+    targets.length = 0
 
     for (let i = 0; i < serverIds.length; i++) {
       const index = (cursor + i) % serverIds.length
       const server = this.#mesh?.servers[serverIds[index]]
 
       if (
-        server?.state === 'available' &&
-        (!needsUpgrade || server.capabilities?.upgrade !== false) &&
-        this.#isTargetAllowed(request, server, context)
+        server?.state !== 'available' ||
+        (needsUpgrade && server.capabilities?.upgrade === false) ||
+        !this.#isTargetAllowed(request, server, context)
       ) {
+        continue
+      }
+
+      // The cursor always moves past the round-robin choice, whatever the hook then selects
+      if (servers.length === 0) {
         this.#cursors.set(origin, (index + 1) % serverIds.length)
+      }
+
+      if (!selectTarget) {
         return server
       }
+
+      servers.push(server)
+      targets.push(this.#getTarget(server))
     }
 
-    return null
+    if (servers.length === 0) {
+      return null
+    }
+
+    // Anything which is not one of the candidates selects the first one, which is the round-robin choice
+    const selected = targets.indexOf(selectTarget!(request, targets, context) as SelectableTarget)
+    return servers[selected === -1 ? 0 : selected]
+  }
+
+  #getTarget (server: MeshServer): SelectableTarget {
+    let target = this.#targets.get(server.serverId)
+
+    if (!target) {
+      target = createTarget(server, this.#getLoad(server.serverId))
+      this.#targets.set(server.serverId, target)
+    }
+
+    return target
+  }
+
+  #getLoad (serverId: string): TargetLoad {
+    let load = this.#loads.get(serverId)
+
+    if (!load) {
+      load = { inflight: 0 }
+      this.#loads.set(serverId, load)
+    }
+
+    return load
+  }
+
+  // Counts a request as in flight for a server. The returned function, which can be called
+  // more than once, must be invoked when the response ends or the request fails. An upgrade
+  // has no response body, so it stops counting when its handshake is answered.
+  #trackInflight (serverId: string): () => void {
+    // Nobody reads the counters without the hook
+    if (!this.#selectTarget) {
+      return noop
+    }
+
+    const load = this.#getLoad(serverId)
+    let inflight = true
+    load.inflight++
+
+    return () => {
+      if (inflight) {
+        inflight = false
+        load.inflight--
+      }
+    }
   }
 
   async #dispatchViaMessagePort (
@@ -649,6 +757,7 @@ export class Interceptor {
   ): Promise<void> {
     this.#pendingDispatches++
     this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
     try {
       const peer = await this.#ensurePeerMessagePort(server)
       const current = this.#currentServer(server, server.origin)
@@ -742,6 +851,7 @@ export class Interceptor {
         }
       }
     } finally {
+      untrack()
       this.#pendingDispatches--
       this.#updateRef()
     }
@@ -756,6 +866,7 @@ export class Interceptor {
   ): Promise<void> {
     this.#pendingDispatches++
     this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
     try {
       const selected = this.#currentServer(server, server.origin, true)
       if (!selected || selected.mode !== 'thread') {
@@ -937,6 +1048,7 @@ export class Interceptor {
             }
 
             peer.pending.delete(id)
+            untrack()
 
             if (head.statusCode === 101) {
               establish(head, control.chunks.slice(i + 1))
@@ -1014,6 +1126,7 @@ export class Interceptor {
       peer.port.postMessage(message, [channel.port2])
       await promise
     } finally {
+      untrack()
       this.#pendingDispatches--
       this.#updateRef()
     }
@@ -1146,12 +1259,21 @@ export class Interceptor {
       return
     }
 
+    const untrack = this.#trackInflight(server.serverId)
+
     if (server.mode === 'tcp') {
-      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest)
+      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest, untrack)
       return
     }
 
-    const peer = await this.#ensurePeerMessagePort(server)
+    let peer: Peer
+    try {
+      peer = await this.#ensurePeerMessagePort(server)
+    } catch (error) {
+      untrack()
+      throw error
+    }
+
     const id = this.#requestId()
 
     const upgradeDiagnostics = {
@@ -1174,6 +1296,7 @@ export class Interceptor {
 
     let responseTimeout: ReturnType<typeof setTimeout> | null = null
     const settle = (): void => {
+      untrack()
       peer.pending.delete(id)
 
       if (responseTimeout !== null) {
@@ -1244,13 +1367,21 @@ export class Interceptor {
     peer.port.postMessage(message, [port])
   }
 
-  #spliceAgentUpgradeToTcp (port: MessagePort, address: string, head: ParsedRequestHead, rest: Buffer): void {
+  #spliceAgentUpgradeToTcp (
+    port: MessagePort,
+    address: string,
+    head: ParsedRequestHead,
+    rest: Buffer,
+    untrack: () => void
+  ): void {
     const url = new URL(address)
     const tcp = netConnect({ host: url.hostname, port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80) })
     const local = new MessagePortDuplex({ port })
 
     local.on('error', () => {})
     tcp.on('error', () => {})
+    tcp.once('data', untrack)
+    tcp.once('close', untrack)
     tcp.on('connect', () => {
       tcp.write(head.raw)
 
@@ -1462,6 +1593,10 @@ export class Interceptor {
         // Tear down the body stream: this notifies the sending side and
         // closes the port, so buffered data can be released.
         body.destroy(reason)
+
+        // The request is over, and no longer in flight. The body reports the error to the
+        // handler only later, and not at all without a reason, which would keep it pending.
+        pending.resolve()
       }
 
       body.on('data', chunk => {
