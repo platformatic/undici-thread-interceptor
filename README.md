@@ -290,7 +290,7 @@ Unlike the other hooks it is a single function, not an array. It receives:
 - `targets`: the servers which can receive the request, in round-robin order. The first one is the server the request would go to without the hook. They are the available servers of the domain which `allowTarget` did not deny, and for upgrades only the ones which can handle them. Each target has the properties of the server in the mesh (`serverId`, `threadId`, `origin`, `mode`, `metadata` and so on) plus `inflight`.
 - `ctx`: the context of the request, shared with the other hooks.
 
-`inflight` is the number of requests which this interceptor sent to the server and which are still waiting for their response to start. An upgrade counts until its handshake is answered, not for as long as the connection stays open. Each interceptor only knows its own requests, so the value does not include what other interceptors, usually in other threads, sent to the same server.
+`inflight` is the number of requests which this interceptor sent to the server and which have not completed yet. A request stops counting when its response body ends or when it fails, so a response which is still being streamed counts for as long as it lasts, including long-lived ones such as server-sent events. An upgrade counts until its handshake is answered, not for as long as the connection stays open. Each interceptor only knows its own requests, so the value does not include what other interceptors, usually in other threads, sent to the same server.
 
 The hook must return one of the `targets`. When it returns anything else the request goes to the first target, which means plain round-robin. When it throws, the request fails with that error.
 

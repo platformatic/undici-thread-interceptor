@@ -50,7 +50,7 @@ import {
 
 // A server which can receive a request, as seen by the selectTarget hook
 export type SelectableTarget = MeshServer & {
-  // Requests sent by this interceptor to the server which are still waiting for their response to start
+  // Requests sent by this interceptor to the server whose response has not ended yet
   readonly inflight: number
 }
 
@@ -146,7 +146,6 @@ class HookHandler {
   #request: DispatchOptions
   #context: Record<PropertyKey, unknown>
   #statusCode: number | undefined
-  #onResponseStarted?: () => void
   #onComplete?: () => void
 
   constructor (
@@ -154,14 +153,12 @@ class HookHandler {
     hooks: InterceptorHooks,
     request: DispatchOptions,
     context: Record<PropertyKey, unknown>,
-    onResponseStarted?: () => void,
     onComplete?: () => void
   ) {
     this.#handler = handler
     this.#hooks = hooks
     this.#request = request
     this.#context = context
-    this.#onResponseStarted = onResponseStarted
     this.#onComplete = onComplete
   }
 
@@ -170,7 +167,6 @@ class HookHandler {
   }
 
   onResponseStart (controller: any, statusCode: number, headers: any, statusMessage?: string): void {
-    this.#onResponseStarted?.()
     this.#statusCode = statusCode
     const response = { statusCode, headers, statusMessage }
     runHooks(this.#hooks.onResponse, this.#request, response, this.#context)
@@ -599,7 +595,7 @@ export class Interceptor {
 
     requests.add(promise)
     this.#updateRef()
-    const responseStarted = this.#trackInflight(server.serverId)
+    const untrack = this.#trackInflight(server.serverId)
     let completed = false
     const complete = (): void => {
       if (completed) {
@@ -607,7 +603,7 @@ export class Interceptor {
       }
 
       completed = true
-      responseStarted()
+      untrack()
       requests.delete(promise)
       if (requests.size === 0) {
         this.#activeTcpRequests.delete(server.serverId)
@@ -619,7 +615,7 @@ export class Interceptor {
     try {
       return dispatch(
         { ...request, origin: server.address } as DispatchOptions,
-        new HookHandler(handler, this.#hooks, request, context, responseStarted, complete)
+        new HookHandler(handler, this.#hooks, request, context, complete)
       )
     } catch (error) {
       complete()
@@ -732,7 +728,8 @@ export class Interceptor {
   }
 
   // Counts a request as in flight for a server. The returned function, which can be called
-  // more than once, must be invoked as soon as the response starts or the request fails.
+  // more than once, must be invoked when the response ends or the request fails. An upgrade
+  // has no response body, so it stops counting when its handshake is answered.
   #trackInflight (serverId: string): () => void {
     // Nobody reads the counters without the hook
     if (!this.#selectTarget) {
@@ -760,7 +757,7 @@ export class Interceptor {
   ): Promise<void> {
     this.#pendingDispatches++
     this.#updateRef()
-    const responseStarted = this.#trackInflight(server.serverId)
+    const untrack = this.#trackInflight(server.serverId)
     try {
       const peer = await this.#ensurePeerMessagePort(server)
       const current = this.#currentServer(server, server.origin)
@@ -801,10 +798,7 @@ export class Interceptor {
         },
         resolve,
         reject,
-        onMessage: AsyncResource.bind((value: unknown) => {
-          responseStarted()
-          this.#handlePeerMessage(pending, value)
-        })
+        onMessage: AsyncResource.bind((value: unknown) => this.#handlePeerMessage(pending, value))
       }
       peer.pending.set(id, pending)
 
@@ -857,7 +851,7 @@ export class Interceptor {
         }
       }
     } finally {
-      responseStarted()
+      untrack()
       this.#pendingDispatches--
       this.#updateRef()
     }
@@ -872,7 +866,7 @@ export class Interceptor {
   ): Promise<void> {
     this.#pendingDispatches++
     this.#updateRef()
-    const responseStarted = this.#trackInflight(server.serverId)
+    const untrack = this.#trackInflight(server.serverId)
     try {
       const selected = this.#currentServer(server, server.origin, true)
       if (!selected || selected.mode !== 'thread') {
@@ -1054,7 +1048,7 @@ export class Interceptor {
             }
 
             peer.pending.delete(id)
-            responseStarted()
+            untrack()
 
             if (head.statusCode === 101) {
               establish(head, control.chunks.slice(i + 1))
@@ -1132,7 +1126,7 @@ export class Interceptor {
       peer.port.postMessage(message, [channel.port2])
       await promise
     } finally {
-      responseStarted()
+      untrack()
       this.#pendingDispatches--
       this.#updateRef()
     }
@@ -1265,10 +1259,10 @@ export class Interceptor {
       return
     }
 
-    const responseStarted = this.#trackInflight(server.serverId)
+    const untrack = this.#trackInflight(server.serverId)
 
     if (server.mode === 'tcp') {
-      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest, responseStarted)
+      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest, untrack)
       return
     }
 
@@ -1276,7 +1270,7 @@ export class Interceptor {
     try {
       peer = await this.#ensurePeerMessagePort(server)
     } catch (error) {
-      responseStarted()
+      untrack()
       throw error
     }
 
@@ -1302,7 +1296,7 @@ export class Interceptor {
 
     let responseTimeout: ReturnType<typeof setTimeout> | null = null
     const settle = (): void => {
-      responseStarted()
+      untrack()
       peer.pending.delete(id)
 
       if (responseTimeout !== null) {
@@ -1378,7 +1372,7 @@ export class Interceptor {
     address: string,
     head: ParsedRequestHead,
     rest: Buffer,
-    responseStarted: () => void
+    untrack: () => void
   ): void {
     const url = new URL(address)
     const tcp = netConnect({ host: url.hostname, port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80) })
@@ -1386,8 +1380,8 @@ export class Interceptor {
 
     local.on('error', () => {})
     tcp.on('error', () => {})
-    tcp.once('data', responseStarted)
-    tcp.once('close', responseStarted)
+    tcp.once('data', untrack)
+    tcp.once('close', untrack)
     tcp.on('connect', () => {
       tcp.write(head.raw)
 
@@ -1599,6 +1593,10 @@ export class Interceptor {
         // Tear down the body stream: this notifies the sending side and
         // closes the port, so buffered data can be released.
         body.destroy(reason)
+
+        // The request is over, and no longer in flight. The body reports the error to the
+        // handler only later, and not at all without a reason, which would keep it pending.
+        pending.resolve()
       }
 
       body.on('data', chunk => {

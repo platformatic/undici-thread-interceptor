@@ -186,10 +186,11 @@ Each candidate passed to the hook is a copy of the mesh server with a live
 `inflight` property. The copies are rebuilt when a newer snapshot arrives, the
 counters are kept by server id and dropped when the server leaves the mesh.
 The interceptor counts a request from the moment it is dispatched to a target
-until its response starts or it fails, for both thread and TCP targets. For
-upgrades that is the handshake response: established tunnels are not counted.
-On the `createUpgradeAgent()` path the first byte sent back to the client
-stands for the start of the response.
+until its response ends or it fails, for both thread and TCP targets, so a
+target which is still streaming a response body counts as busy. An aborted
+response stops counting right away. For upgrades the response is the
+handshake: established tunnels are not counted. On the `createUpgradeAgent()`
+path the first byte sent back to the client stands for the handshake response.
 
 TCP targets are dispatched directly using the target address. They do not use
 peer ports or synthetic thread-mode request diagnostics.

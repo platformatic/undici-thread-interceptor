@@ -498,20 +498,60 @@ for (const mode of ['thread', 'tcp'] as const) {
     await waitFor(() => held['server-1'].size === 2 && held['server-2'].size === 1)
     deepStrictEqual([...held['server-1'].keys()].toSorted(), ['/hold/a', '/hold/c'])
 
-    // A request is no longer counted once its response starts, even if the body is not complete
+    // A request is still counted once its response starts, until its body is complete
     held['server-1'].get('/hold/a')!.write('started')
     const started = await a
-    deepStrictEqual(await probe(mesh), ['server-1:1', 'server-2:1'])
+    deepStrictEqual(await probe(mesh), ['server-1:2', 'server-2:1'])
 
     held['server-2'].get('/hold/b')!.end('done')
     strictEqual(await (await b).body.text(), 'done')
-    deepStrictEqual(await probe(mesh), ['server-1:1', 'server-2:0'])
+    deepStrictEqual(await probe(mesh), ['server-1:2', 'server-2:0'])
 
     held['server-1'].get('/hold/a')!.end()
-    held['server-1'].get('/hold/c')!.end('done')
     strictEqual(await started.body.text(), 'started')
+    deepStrictEqual(await probe(mesh), ['server-1:1', 'server-2:0'])
+
+    held['server-1'].get('/hold/c')!.end('done')
     strictEqual(await (await c).body.text(), 'done')
     deepStrictEqual(await probe(mesh), ['server-1:0', 'server-2:0'])
+  })
+
+  test(`a request whose response is aborted is no longer in flight for ${mode} targets`, async t => {
+    const held = new Map<string, ServerResponse>()
+    const mesh = await createSelectionMesh(t, [{ serverId: 'server-1', mode, handler: createHandler('server-1', held) }])
+
+    const controller = new AbortController()
+    const response = request('http://target.local/hold', { dispatcher: mesh.agent, signal: controller.signal })
+    await waitFor(() => held.size === 1)
+    held.get('/hold')!.write('started')
+    const { body } = await response
+
+    controller.abort()
+    await rejects(body.text(), { name: 'AbortError' })
+    deepStrictEqual(await probe(mesh), ['server-1:0'])
+  })
+
+  test(`a request aborted without a reason is no longer in flight for ${mode} targets`, async t => {
+    const held = new Map<string, ServerResponse>()
+    const mesh = await createSelectionMesh(t, [{ serverId: 'server-1', mode, handler: createHandler('server-1', held) }])
+
+    // Without a reason the body is destroyed without an error, which never reaches the handler
+    const aborted = new Promise<void>(resolve => {
+      mesh.agent.dispatch(
+        { origin: 'http://target.local', path: '/hold', method: 'GET' },
+        {
+          onResponseData (controller) {
+            controller.abort(undefined as unknown as Error)
+            resolve()
+          }
+        }
+      )
+    })
+    await waitFor(() => held.size === 1)
+    held.get('/hold')!.write('started')
+    await aborted
+
+    deepStrictEqual(await probe(mesh), ['server-1:0'])
   })
 
   test(`selectTarget can send the requests to the least busy of the ${mode} targets`, async t => {
