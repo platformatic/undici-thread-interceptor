@@ -175,6 +175,22 @@ selection additionally requires `capabilities.upgrade !== false`.
 `allowTarget` hooks run in order for each candidate. Returning `false` skips
 that candidate and continues selection. Any other return value allows it.
 
+Without a `selectTarget` hook the first eligible candidate from the cursor is
+selected. With the hook, all the eligible candidates are collected in cursor
+order and passed to it, and the cursor still moves past the first one, so
+returning nothing behaves as round-robin. A returned value which is not one of
+the candidates selects the first one. The hook also runs when a request is
+selected again because its target changed during dispatch.
+
+Each candidate passed to the hook is a copy of the mesh server with a live
+`inflight` property. The copies are rebuilt when a newer snapshot arrives, the
+counters are kept by server id and dropped when the server leaves the mesh.
+The interceptor counts a request from the moment it is dispatched to a target
+until its response starts or it fails, for both thread and TCP targets. For
+upgrades that is the handshake response: established tunnels are not counted.
+On the `createUpgradeAgent()` path the first byte sent back to the client
+stands for the start of the response.
+
 TCP targets are dispatched directly using the target address. They do not use
 peer ports or synthetic thread-mode request diagnostics.
 

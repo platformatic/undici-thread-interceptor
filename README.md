@@ -160,7 +160,7 @@ const ws = new WebSocket('ws://api.local/updates', { dispatcher: agent })
 
 Use `ws://` URLs for mesh domains. Mesh origins are `http:`-based, so a `wss://` URL never matches the mesh — it is delegated to regular Undici dispatch, which will attempt a real TLS connection. There is no TLS inside the mesh; the tunnel runs over `MessagePort`s.
 
-The connection is tunneled between threads over a dedicated `MessagePort` as raw bytes: the server performs its real handshake, so subprotocols, ping/pong, close codes, and `permessage-deflate` behave exactly as over TCP. TCP targets upgrade over their real address. Routing, `allowTarget` hooks, and `connectTimeout` apply to upgrades the same way they apply to requests — `connectTimeout` covers the window from dispatch until the handshake response arrives.
+The connection is tunneled between threads over a dedicated `MessagePort` as raw bytes: the server performs its real handshake, so subprotocols, ping/pong, close codes, and `permessage-deflate` behave exactly as over TCP. TCP targets upgrade over their real address. Routing, `allowTarget` and `selectTarget` hooks, and `connectTimeout` apply to upgrades the same way they apply to requests — `connectTimeout` covers the window from dispatch until the handshake response arrives.
 
 Handshake rejections are transparent: when the server answers an upgrade with a non-101 response (for example `ws` rejecting with a `400`), the response is replayed to the client as a regular HTTP response, exactly as it would arrive over TCP. A target that advertises the upgrade capability but has no `'upgrade'` listener attached at request time answers `501`; a server that is unavailable when the upgrade arrives (a selection race with pause/close) answers `503`.
 
@@ -195,7 +195,7 @@ await app.register(proxy, {
 })
 ```
 
-The agent supports upgrade requests only: regular HTTP requests to mesh domains through it receive a `501` (use the undici interceptor for those). Mesh upstreams must use `ws://`/`http://`; interceptor `onRequest`/`allowTarget` hooks and `connectTimeout` apply, while response hooks and the `upgrade:established`/`upgrade:rejected` diagnostics do not fire on this path — after routing, the connection is a direct byte pipe and the handshake response is parsed by the client itself.
+The agent supports upgrade requests only: regular HTTP requests to mesh domains through it receive a `501` (use the undici interceptor for those). Mesh upstreams must use `ws://`/`http://`; interceptor `onRequest`/`allowTarget`/`selectTarget` hooks and `connectTimeout` apply, while response hooks and the `upgrade:established`/`upgrade:rejected` diagnostics do not fire on this path — after routing, the connection is a direct byte pipe and the handshake response is parsed by the client itself.
 
 Targets advertise an `upgrade` capability in the mesh (`capabilities.upgrade`). Bare request handlers cannot accept upgrades and are skipped by upgrade selection; if no target can upgrade, dispatch fails with `NoAvailableTargetError`. To serve upgrades without an `http.Server`, pass an explicit handler:
 
@@ -233,7 +233,7 @@ The interceptor checks the configured domain suffix case-insensitively. Requests
 
 ## Hooks
 
-Hooks can be a function or an array of functions. Hooks must be synchronous. Async hooks are rejected.
+Hooks can be a function or an array of functions, except `selectTarget` which is a single function. Hooks must be synchronous. Async hooks are rejected.
 
 ### Interceptor Hooks
 
@@ -261,7 +261,42 @@ const interceptor = createInterceptor({
 
 `allowTarget` is an access-control hook. Returning `false` denies that target and selection continues with the next available target. In hook arrays, evaluation stops on the first `false`.
 
-For WebSocket upgrades, `onRequest` and `allowTarget` run as usual and `onResponse` fires with the handshake response (`statusCode: 101` on establishment, or the rejection status). `onResponseEnd` fires for rejected handshakes but never for established connections — they are long-lived and have no response end. Neither response hook fires on the `createUpgradeAgent()` path, where the handshake response goes straight to the client.
+#### `selectTarget`
+
+By default the requests for a domain are distributed among its available servers in round-robin. The `selectTarget` hook replaces that choice, for instance to send each request to the least busy server.
+
+```js
+const interceptor = createInterceptor({
+  meshId: 'app',
+  domain: '.local',
+  // Sends each request to the server with fewer requests in flight
+  selectTarget (req, targets, ctx) {
+    let selected = targets[0]
+
+    for (const target of targets) {
+      if (target.inflight < selected.inflight) {
+        selected = target
+      }
+    }
+
+    return selected
+  }
+})
+```
+
+Unlike the other hooks it is a single function, not an array. It receives:
+
+- `req`: the request, as received by `onRequest`.
+- `targets`: the servers which can receive the request, in round-robin order. The first one is the server the request would go to without the hook. They are the available servers of the domain which `allowTarget` did not deny, and for upgrades only the ones which can handle them. Each target has the properties of the server in the mesh (`serverId`, `threadId`, `origin`, `mode`, `metadata` and so on) plus `inflight`.
+- `ctx`: the context of the request, shared with the other hooks.
+
+`inflight` is the number of requests which this interceptor sent to the server and which are still waiting for their response to start. An upgrade counts until its handshake is answered, not for as long as the connection stays open. Each interceptor only knows its own requests, so the value does not include what other interceptors, usually in other threads, sent to the same server.
+
+The hook must return one of the `targets`. When it returns anything else the request goes to the first target, which means plain round-robin. When it throws, the request fails with that error.
+
+The hook is called for every request with at least one eligible target, even when there is only one, and `allowTarget` is then evaluated for all the available servers of the domain instead of stopping at the first one it accepts. The `targets` array is reused across calls, so it must not be used after the hook returns.
+
+For WebSocket upgrades, `onRequest`, `allowTarget` and `selectTarget` run as usual and `onResponse` fires with the handshake response (`statusCode: 101` on establishment, or the rejection status). `onResponseEnd` fires for rejected handshakes but never for established connections — they are long-lived and have no response end. Neither response hook fires on the `createUpgradeAgent()` path, where the handshake response goes straight to the client.
 
 ### Server Hooks
 
@@ -403,6 +438,7 @@ interface InterceptorOptions {
   metadata?: unknown
   onRequest?: Hook | Hook[]
   allowTarget?: Hook | Hook[]
+  selectTarget?: Hook
   onResponse?: Hook | Hook[]
   onResponseEnd?: Hook | Hook[]
   onError?: Hook | Hook[]
