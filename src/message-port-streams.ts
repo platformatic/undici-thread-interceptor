@@ -27,9 +27,11 @@ function ownsBackingStore (chunk: Uint8Array): boolean {
 // side. Those ArrayBuffers are external memory for V8, and enough of them
 // force major GCs. Chunks that are views over a larger ArrayBuffer are
 // therefore copied into a single exact-size one, which is then transferred.
+// Several chunks in one message are packed in the same way even when each
+// owns its memory: one buffer is cheaper to receive than many small ones.
 function postChunks (port: MessagePort, chunks: unknown[]): void {
   let total = 0
-  let pack = false
+  let pack = chunks.length > 1
 
   for (const chunk of chunks) {
     if (!(chunk instanceof Uint8Array)) {
@@ -42,8 +44,8 @@ function postChunks (port: MessagePort, chunks: unknown[]): void {
   }
 
   if (!pack) {
-    // The clone is already exact-size. The chunks are not transferred, as
-    // they may still be referenced by whoever wrote them.
+    // A single chunk whose clone is already exact-size. It is not
+    // transferred, as it may still be referenced by whoever wrote it.
     port.postMessage({ chunks })
     return
   }
