@@ -2,8 +2,8 @@ import { deepStrictEqual, strictEqual } from 'node:assert'
 import { once } from 'node:events'
 import { pipeline, Readable } from 'node:stream'
 import { test } from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
-import { MessageChannel, Worker } from 'node:worker_threads'
+import { setImmediate as immediate, setTimeout as sleep } from 'node:timers/promises'
+import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads'
 
 import {
   MessagePortDuplex,
@@ -13,6 +13,29 @@ import {
   toOwnedBuffer
 } from '../src/message-port-streams.ts'
 import { workerURL } from './helper.ts'
+
+type PortMessage = Record<string, unknown>
+
+function waitForMessage (port: MessagePort, predicate: (message: PortMessage) => boolean): Promise<void> {
+  return new Promise(resolve => {
+    port.on('message', function onMessage (message: PortMessage) {
+      if (predicate(message)) {
+        port.off('message', onMessage)
+        resolve()
+      }
+    })
+  })
+}
+
+// A MessagePort delivers its messages in order, and the streams ignore the
+// messages they do not know. Once the barrier arrives, everything that was
+// posted to `to` before it was delivered, and the listeners registered before
+// this call (the ones of the stream that owns the port) have handled it.
+async function barrier (from: MessagePort, to: MessagePort): Promise<void> {
+  const arrived = waitForMessage(to, message => message.barrier === true)
+  from.postMessage({ barrier: true })
+  await arrived
+}
 
 test('MessagePortWritable writes to MessagePortReadable', async () => {
   const channel = new MessageChannel()
@@ -229,26 +252,40 @@ test('MessagePortWritable.asTransferable streams body data to a worker', async (
 test('MessagePortWritable completes writes asynchronously and in order', async () => {
   const channel = new MessageChannel()
   const writable = new MessagePortWritable({ port: channel.port2 })
-  const messages: Array<{ chunks?: Uint8Array[] }> = []
+  const messages: Array<{ chunks: Uint8Array[] }> = []
 
-  channel.port1.on('message', message => messages.push(message))
+  channel.port1.on('message', message => {
+    if (message.chunks) {
+      messages.push(message)
+    }
+  })
+  const fin = waitForMessage(channel.port1, message => message.fin === true)
 
   let completed = 0
+  const { promise: allCompleted, resolve: lastCompleted } = Promise.withResolvers<void>()
   writable.write(Buffer.from('a'), () => completed++)
   writable.write(Buffer.from('b'), () => completed++)
-  writable.write(Buffer.from('c'), () => completed++)
+  writable.write(Buffer.from('c'), () => {
+    completed++
+    lastCompleted()
+  })
 
   // Writes never complete synchronously.
   strictEqual(completed, 0)
-  await sleep(50)
+  await allCompleted
 
   strictEqual(completed, 3)
+
+  // destroy() posts { fin: true } after the data: once it arrives, every
+  // message that carries chunks has been received.
+  writable.destroy()
+  await fin
+
   // The first write goes out alone, and the stream batches the ones made
   // while it was pending.
   strictEqual(messages.length, 2)
-  deepStrictEqual(Buffer.concat(messages.flatMap(message => message.chunks!)), Buffer.from('abc'))
+  deepStrictEqual(Buffer.concat(messages.flatMap(message => message.chunks)), Buffer.from('abc'))
 
-  writable.destroy()
   await once(writable, 'close')
   channel.port1.close()
 })
@@ -265,30 +302,46 @@ test('MessagePortWritable stops after a window until credit is granted', async (
     }
   })
 
-  let first = false
+  // The sender decides whether a write completes in the same synchronous
+  // block that posts its data. By the time that data is received here the
+  // decision was taken: a callback that was not called can only be called by
+  // a credit grant.
+  const receivedBytes = (bytes: number): Promise<void> => {
+    return waitForMessage(channel.port1, () => received >= bytes)
+  }
+
   let second = false
   let third = false
-  writable.write(chunk, () => { first = true })
-  await sleep(20)
-  strictEqual(first, true)
+  const first = Promise.withResolvers<void>()
+  const secondCompleted = Promise.withResolvers<void>()
+  const thirdCompleted = Promise.withResolvers<void>()
+
+  writable.write(chunk, () => first.resolve())
+  await first.promise
 
   // This write uses up the window: it is sent, but it does not complete.
-  writable.write(chunk, () => { second = true })
-  await sleep(20)
+  writable.write(chunk, () => {
+    second = true
+    secondCompleted.resolve()
+  })
+  await receivedBytes(STREAM_WINDOW)
   strictEqual(received, STREAM_WINDOW)
   strictEqual(second, false)
 
   channel.port1.postMessage({ more: STREAM_WINDOW / 2 })
-  await sleep(20)
+  await secondCompleted.promise
   strictEqual(second, true)
 
-  writable.write(chunk, () => { third = true })
-  await sleep(20)
+  writable.write(chunk, () => {
+    third = true
+    thirdCompleted.resolve()
+  })
+  await receivedBytes(STREAM_WINDOW + STREAM_WINDOW / 2)
   strictEqual(third, false)
 
   // A consumer that reads the port directly resets the window.
   channel.port1.postMessage({ more: true })
-  await sleep(20)
+  await thirdCompleted.promise
   strictEqual(third, true)
 
   writable.destroy()
@@ -310,14 +363,22 @@ test('MessagePortReadable grants credit as data is consumed', async () => {
   readable.on('data', chunk => { consumed += chunk.length })
 
   channel.port2.postMessage({ chunks: [Buffer.alloc(1024)] })
-  await sleep(20)
+  await once(readable, 'data')
+
+  // The stream is asked for more data, which is when it grants credit, on the
+  // next tick after the chunk is consumed. A round trip over the channel
+  // covers that: the first barrier is received after that tick, and a grant
+  // posted before the second one is sent would be received ahead of it.
+  await barrier(channel.port2, channel.port1)
+  await barrier(channel.port1, channel.port2)
 
   // Less than half a window was consumed: no message is sent back.
   strictEqual(consumed, 1024)
   deepStrictEqual(grants, [])
 
+  const granted = waitForMessage(channel.port2, message => typeof message.more === 'number')
   channel.port2.postMessage({ chunks: [Buffer.alloc(STREAM_WINDOW / 2)] })
-  await sleep(20)
+  await granted
 
   deepStrictEqual(grants, [1024 + STREAM_WINDOW / 2])
 
@@ -344,8 +405,38 @@ test('MessagePortWritable does not outrun a consumer that is not reading', async
     }
   })
 
+  // Everything the streams do is driven by data and credit messages, by the
+  // setImmediate() of the sender and by process.nextTick(). The pipeline is
+  // therefore stalled once a whole cycle passes without any of them: an
+  // immediate queued after the one of the sender, then a round trip over the
+  // channel, which flushes the messages in flight in both directions. Next
+  // ticks never outlive the callback that queued them.
+  let activity = 0
+  const countActivity = (message: PortMessage): void => {
+    if (!message.barrier) {
+      activity++
+    }
+  }
+  channel.port1.on('message', countActivity)
+  channel.port2.on('message', countActivity)
+
   pipeline(source, writable, () => {})
-  await sleep(100)
+
+  // A source that was read to its end means that the producer was not held
+  // back at all: the assertions below report it, and the ports may be closed.
+  for (;;) {
+    const seen = activity + produced
+    await immediate()
+    await barrier(channel.port2, channel.port1)
+    await barrier(channel.port1, channel.port2)
+
+    if (activity + produced === seen || produced >= total) {
+      break
+    }
+  }
+
+  channel.port1.off('message', countActivity)
+  channel.port2.off('message', countActivity)
 
   // One window in flight, plus what the two streams buffer on the way.
   strictEqual(produced < 4 * STREAM_WINDOW, true)
