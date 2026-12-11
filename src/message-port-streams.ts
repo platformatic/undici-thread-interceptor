@@ -3,7 +3,7 @@ import { Duplex } from 'node:stream'
 
 interface StreamControl {
   chunks?: unknown[]
-  more?: boolean
+  more?: boolean | number
   fin?: boolean
   err?: Error
 }
@@ -15,6 +15,150 @@ function postControl (port: MessagePort, control: StreamControl): void {
     // A destroy reason that cannot be structured-cloned must not prevent the
     // teardown: the port is closed right after, and the other side reacts to
     // that instead.
+  }
+}
+
+function ownsBackingStore (chunk: Uint8Array): boolean {
+  return chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.byteLength
+}
+
+// postMessage() clones the whole backing ArrayBuffer of a view, so a small
+// Buffer allocated from the Buffer pool costs a full pool slab on the other
+// side. Those ArrayBuffers are external memory for V8, and enough of them
+// force major GCs. Chunks that are views over a larger ArrayBuffer are
+// therefore copied into a single exact-size one, which is then transferred.
+// Several chunks in one message are packed in the same way even when each
+// owns its memory: one buffer is cheaper to receive than many small ones.
+function postChunks (port: MessagePort, chunks: unknown[]): void {
+  let total = 0
+  let pack = chunks.length > 1
+
+  for (const chunk of chunks) {
+    if (!(chunk instanceof Uint8Array)) {
+      port.postMessage({ chunks })
+      return
+    }
+
+    total += chunk.byteLength
+    pack ||= !ownsBackingStore(chunk)
+  }
+
+  if (!pack) {
+    // A single chunk whose clone is already exact-size. It is not
+    // transferred, as it may still be referenced by whoever wrote it.
+    port.postMessage({ chunks })
+    return
+  }
+
+  const packed = Buffer.allocUnsafeSlow(total)
+  let offset = 0
+  for (const chunk of chunks as Uint8Array[]) {
+    packed.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  port.postMessage({ chunks: [packed] }, [packed.buffer as ArrayBuffer])
+}
+
+// Flow control. A MessagePort has no backpressure: postMessage() always
+// succeeds and the message waits in the queue of the other side. The sender
+// may therefore have at most STREAM_WINDOW bytes in flight, and the receiver
+// grants credit back with { more: <bytes> } as its consumer takes the data.
+// { more: true } resets the credit to a full window: it is what the code that
+// reads a port directly, without one of the streams below, sends.
+export const STREAM_WINDOW = 64 * 1024
+
+function chunkSize (chunk: unknown): number {
+  if (chunk instanceof Uint8Array) {
+    return chunk.byteLength
+  }
+
+  return typeof chunk === 'string' ? chunk.length : 1
+}
+
+class ChunkSender {
+  #port: MessagePort
+  #credit = STREAM_WINDOW
+  #batch: unknown[] = []
+  #scheduled = false
+  #callback: ((error?: Error | null) => void) | null = null
+
+  constructor (port: MessagePort) {
+    this.#port = port
+  }
+
+  send (chunks: unknown[], callback: (error?: Error | null) => void): void {
+    for (const chunk of chunks) {
+      this.#credit -= chunkSize(chunk)
+      this.#batch.push(chunk)
+    }
+
+    // Everything written during one turn of the event loop is sent as one
+    // message. The write completes after that, and not synchronously, so that
+    // a producer that never waits still yields to the event loop.
+    this.#callback = callback
+
+    if (!this.#scheduled) {
+      this.#scheduled = true
+      setImmediate(() => {
+        this.#scheduled = false
+        this.#post()
+
+        if (this.#credit > 0) {
+          this.#resume()
+        }
+      })
+    }
+  }
+
+  grant (more: boolean | number): void {
+    this.#credit = typeof more === 'number' ? this.#credit + more : STREAM_WINDOW
+
+    if (this.#credit > 0 && !this.#scheduled) {
+      this.#resume()
+    }
+  }
+
+  // Sends what was already accepted, before the stream is torn down.
+  end (): void {
+    this.#callback = null
+    this.#post()
+  }
+
+  #post (): void {
+    if (this.#batch.length > 0) {
+      const batch = this.#batch
+      this.#batch = []
+      postChunks(this.#port, batch)
+    }
+  }
+
+  #resume (): void {
+    const callback = this.#callback
+    this.#callback = null
+    callback?.()
+  }
+}
+
+class CreditGranter {
+  #port: MessagePort
+  #pending = 0
+
+  constructor (port: MessagePort) {
+    this.#port = port
+  }
+
+  received (chunk: unknown): void {
+    this.#pending += chunkSize(chunk)
+  }
+
+  // Called when the consumer wants more data. Credit is granted in steps of
+  // half a window at least, to keep the number of messages low.
+  wanted (): void {
+    if (this.#pending >= STREAM_WINDOW / 2) {
+      this.#port.postMessage({ more: this.#pending })
+      this.#pending = 0
+    }
   }
 }
 
@@ -30,10 +174,40 @@ export function toBufferChunk (chunk: unknown): Buffer | string {
   return Buffer.from(chunk as ArrayBuffer)
 }
 
+// Prepares a body sent inline in a message, for the same reason as above: a
+// single chunk that owns its backing ArrayBuffer is returned as is, to be
+// cloned, as its owner may still use it. Anything else is copied into an
+// exact-size buffer, which is added to the transfer list.
+export function packBody (chunks: Uint8Array[], transferList: (MessagePort | ArrayBuffer)[]): Uint8Array {
+  if (chunks.length === 1 && ownsBackingStore(chunks[0])) {
+    return chunks[0]
+  }
+
+  let total = 0
+  for (const chunk of chunks) {
+    total += chunk.byteLength
+  }
+
+  if (total === 0) {
+    return Buffer.alloc(0)
+  }
+
+  const packed = Buffer.allocUnsafeSlow(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    packed.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  transferList.push(packed.buffer as ArrayBuffer)
+  return packed
+}
+
 export class MessagePortDuplex extends Duplex {
   messagePort: MessagePort
-  #callback: ((error?: Error | null) => void) | null
+  #sender: ChunkSender
   #otherSideDestroyed: boolean
+  #granter: CreditGranter
   #finReceived: boolean
   #finSent: boolean
 
@@ -42,20 +216,20 @@ export class MessagePortDuplex extends Duplex {
     // what ws and undici expect from an upgraded connection.
     super({ allowHalfOpen })
     this.messagePort = port
-    this.#callback = null
+    this.#sender = new ChunkSender(port)
     this.#otherSideDestroyed = false
+    this.#granter = new CreditGranter(port)
     this.#finReceived = false
     this.#finSent = false
 
     this.messagePort.on('message', (control: StreamControl) => {
       if (Array.isArray(control.chunks)) {
         for (const chunk of control.chunks) {
+          this.#granter.received(chunk)
           this.push(toBufferChunk(chunk))
         }
       } else if (control.more) {
-        const callback = this.#callback
-        this.#callback = null
-        callback?.()
+        this.#sender.grant(control.more)
       } else if (control.fin) {
         this.#finReceived = true
         this.push(null)
@@ -73,17 +247,15 @@ export class MessagePortDuplex extends Duplex {
   }
 
   _read (): void {
-    this.messagePort.postMessage({ more: true })
+    this.#granter.wanted()
   }
 
   _write (chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: [chunk] })
-    this.#callback = callback
+    this.#sender.send([chunk], callback)
   }
 
   _writev (chunks: Array<{ chunk: unknown }>, callback: (error?: Error | null) => void): void {
-    this.messagePort.postMessage({ chunks: chunks.map(({ chunk }) => chunk) })
-    this.#callback = callback
+    this.#sender.send(chunks.map(({ chunk }) => chunk), callback)
   }
 
   _final (callback: (error?: Error | null) => void): void {
@@ -93,6 +265,8 @@ export class MessagePortDuplex extends Duplex {
   }
 
   _destroy (err: Error | null, callback: (error?: Error | null) => void): void {
+    this.#sender.end()
+
     if (!this.#otherSideDestroyed) {
       if (err) {
         postControl(this.messagePort, { err })

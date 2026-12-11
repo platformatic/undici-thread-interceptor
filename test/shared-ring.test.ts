@@ -16,6 +16,8 @@ interface Pair {
   reader: BodyTransport
   writerPort: MessagePort
   readerPort: MessagePort
+  /** Resolves once the reader has handled everything the writer posted so far, as the rings it announced. */
+  delivered: () => Promise<void>
 }
 
 interface Announcement {
@@ -36,11 +38,32 @@ function attach (port: MessagePort): BodyTransport {
   return bodies
 }
 
+// A port delivers its messages in order, so once the marker arrives everything posted before it was handled.
+function barrier (from: MessagePort, to: MessagePort): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const onMessage = (message: { barrier?: boolean }): void => {
+    if (message.barrier) {
+      to.off('message', onMessage)
+      resolve()
+    }
+  }
+
+  to.on('message', onMessage)
+  from.postMessage({ barrier: true })
+  return promise
+}
+
 // Two transports at the ends of a channel, as an interceptor and a server have them.
 function createPair (t: TestContext): Pair {
   const { port1, port2 } = new MessageChannel()
   t.after(() => port1.close())
-  return { writer: attach(port1), reader: attach(port2), writerPort: port1, readerPort: port2 }
+  return {
+    writer: attach(port1),
+    reader: attach(port2),
+    writerPort: port1,
+    readerPort: port2,
+    delivered: () => barrier(port1, port2)
+  }
 }
 
 async function collect (stream: Readable): Promise<Buffer> {
@@ -75,11 +98,10 @@ function endless (t: TestContext): Readable {
 }
 
 test('carries a body through a ring', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
 
   const index = writer.send('1', Readable.from(['Hello, ', 'World!']))
-  // The ring is announced before anything refers to it.
-  await sleep(10)
+  await delivered()
 
   deepStrictEqual(await collect(reader.receive('1', index)), Buffer.from('Hello, World!'))
   strictEqual(writer.active, 0)
@@ -87,27 +109,27 @@ test('carries a body through a ring', async t => {
 })
 
 test('carries a body larger than the ring', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const body = randomBytes(RING_CAPACITY * 10 + 123)
 
   const index = writer.send('1', Readable.from(slices(body, 7919)))
-  await sleep(10)
+  await delivered()
 
   deepStrictEqual(await collect(reader.receive('1', index)), body)
 })
 
 test('carries a chunk larger than the ring', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const body = randomBytes(RING_CAPACITY * 3 + 1)
 
   const index = writer.send('1', Readable.from([body]))
-  await sleep(10)
+  await delivered()
 
   deepStrictEqual(await collect(reader.receive('1', index)), body)
 })
 
 test('stops the writer while the reader does not consume', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const body = randomBytes(RING_CAPACITY * 8)
   let produced = 0
 
@@ -121,7 +143,7 @@ test('stops the writer while the reader does not consume', async t => {
   })
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   const readable = reader.receive('1', index)
   await sleep(50)
 
@@ -132,7 +154,7 @@ test('stops the writer while the reader does not consume', async t => {
 })
 
 test('wakes a reader that waits for a slow writer', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
 
   async function * slow (): AsyncGenerator<string> {
     for (const part of ['a', 'b', 'c']) {
@@ -142,17 +164,17 @@ test('wakes a reader that waits for a slow writer', async t => {
   }
 
   const index = writer.send('1', slow())
-  await sleep(10)
+  await delivered()
 
   deepStrictEqual(await collect(reader.receive('1', index)), Buffer.from('abc'))
 })
 
 test('reports the error of the writer to the reader', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   const readable = reader.receive('1', index)
   source.push('partial')
   const failed = once(readable, 'error')
@@ -166,12 +188,15 @@ test('reports the error of the writer to the reader', async t => {
 })
 
 test('reports an error of the writer that comes before the reader', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
 
   const index = writer.send('1', source)
   source.destroy(new Error('kaboom'))
+  // The notice is posted once the writer is destroyed, and has to arrive before the body is taken.
+  await whenClosed(source)
   await sleep(10)
+  await delivered()
   const readable = reader.receive('1', index)
 
   const [error] = await requestWithTimeout(once(readable, 'error'), 2000) as Error[]
@@ -179,12 +204,12 @@ test('reports an error of the writer that comes before the reader', async t => {
 })
 
 test('stops the writer when the reader is destroyed', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
   const closed = whenClosed(source)
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   const readable = reader.receive('1', index)
   readable.on('error', () => {})
   readable.destroy(new Error('gone'))
@@ -195,12 +220,12 @@ test('stops the writer when the reader is destroyed', async t => {
 })
 
 test('stops the writer when the reader is destroyed without a reason', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
   const closed = whenClosed(source)
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   reader.receive('1', index).destroy()
 
   await requestWithTimeout(closed, 2000)
@@ -209,12 +234,12 @@ test('stops the writer when the reader is destroyed without a reason', async t =
 })
 
 test('stops the writer of a body nobody takes', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
   const closed = whenClosed(source)
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   reader.discard('1', index)
 
   await requestWithTimeout(closed, 2000)
@@ -222,10 +247,10 @@ test('stops the writer of a body nobody takes', async t => {
 })
 
 test('reuses a ring once both sides left it', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
 
   const first = writer.send('1', Readable.from(['first']))
-  await sleep(10)
+  await delivered()
   deepStrictEqual(await collect(reader.receive('1', first)), Buffer.from('first'))
 
   // An aborted body leaves the ring usable as well.
@@ -242,11 +267,11 @@ test('reuses a ring once both sides left it', async t => {
 })
 
 test('takes another ring for a concurrent body', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
 
   const first = writer.send('1', Readable.from(['first']))
   const second = writer.send('2', Readable.from(['second']))
-  await sleep(10)
+  await delivered()
 
   ok(first !== second)
   deepStrictEqual(await collect(reader.receive('2', second)), Buffer.from('second'))
@@ -264,7 +289,7 @@ test('tells when bodies are in transit', async t => {
   await writer.idle()
   const index = writer.send('1', Readable.from(['body']))
   const idle = writer.idle()
-  await sleep(10)
+  await barrier(port1, port2)
   await collect(reader.receive('1', index))
   await requestWithTimeout(idle, 2000)
 
@@ -272,13 +297,13 @@ test('tells when bodies are in transit', async t => {
 })
 
 test('ends the bodies that cannot be completed when the port closes', async t => {
-  const { writer, reader, readerPort } = createPair(t)
+  const { writer, reader, readerPort, delivered } = createPair(t)
   const source = endless(t)
   const closed = whenClosed(source)
 
   const complete = writer.send('1', Readable.from(['all in the ring']))
   const partial = writer.send('2', source)
-  await sleep(10)
+  await delivered()
   const completeReadable = reader.receive('1', complete)
   const partialReadable = reader.receive('2', partial)
   const failed = once(partialReadable, 'error')
@@ -377,12 +402,12 @@ test('gives back the rings a quieter load does not need', t => {
 })
 
 test('stops the writer when the reason of the reader cannot be cloned', async t => {
-  const { writer, reader } = createPair(t)
+  const { writer, reader, delivered } = createPair(t)
   const source = endless(t)
   const closed = whenClosed(source)
 
   const index = writer.send('1', source)
-  await sleep(10)
+  await delivered()
   const readable = reader.receive('1', index)
   readable.on('error', () => {})
   readable.destroy(new Error('gone', { cause: { notCloneable () {} } }))

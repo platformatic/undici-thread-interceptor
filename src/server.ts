@@ -6,7 +6,7 @@ import { MessageChannel, threadId } from 'node:worker_threads'
 import { BodyTransport } from './body-transport.ts'
 import { channels } from './diagnostics.ts'
 import { buildFakeRequest, FakeSocket, type FakeIncomingMessage } from './fake-socket.ts'
-import { MessagePortDuplex } from './message-port-streams.ts'
+import { MessagePortDuplex, packBody } from './message-port-streams.ts'
 import {
   MAX_BODY,
   Message,
@@ -735,7 +735,10 @@ export class Server {
       url: message.path,
       headers,
       query: message.query,
-      body: !Buffer.isBuffer(body) && body instanceof Uint8Array ? Buffer.from(body) : body,
+      // The body was cloned or transferred for this thread: wrap it, do not copy it
+      body: !Buffer.isBuffer(body) && body instanceof Uint8Array
+        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+        : body,
       payloadAsStream: true
     }
 
@@ -809,9 +812,10 @@ export class Server {
     }
     const contentLength = headers['content-length']
     const length = contentLength === undefined ? undefined : Number(contentLength)
+    const transferList: ArrayBuffer[] = []
 
     if (length !== undefined && length >= 0 && length < MAX_BODY) {
-      message.body = await this.#collectBody(res.stream())
+      message.body = packBody(await this.#collectBody(res.stream()), transferList)
     } else {
       const bodies = this.#bodies.get(port)
 
@@ -824,17 +828,17 @@ export class Server {
       message.bodyRing = bodies.send(id, res.stream())
     }
 
-    port.postMessage(message)
+    port.postMessage(message, transferList)
   }
 
-  async #collectBody (stream: Readable): Promise<Buffer> {
+  async #collectBody (stream: Readable): Promise<Buffer[]> {
     const chunks: Buffer[] = []
 
     for await (const chunk of stream) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
     }
 
-    return Buffer.concat(chunks)
+    return chunks
   }
 }
 

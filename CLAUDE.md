@@ -22,7 +22,7 @@ This package provides a v2-only Undici interceptor that routes HTTP requests to 
 - `src/protocol.ts` - Message enum, mesh data structures, and request/response message types.
 - `src/shared-ring.ts` - Circular buffer on a `SharedArrayBuffer`, its readable/writable streams, and the ring pool.
 - `src/body-transport.ts` - Per-peer transport of streamed request and response bodies over shared rings.
-- `src/message-port-streams.ts` - `MessagePort` duplex stream for upgraded sockets.
+- `src/message-port-streams.ts` - `MessagePort` duplex stream for upgraded sockets, and exact-size packing of inline bodies.
 - `src/request-queue.ts` - Fair request queue that yields under high same-loop load.
 - `src/diagnostics.ts` - Undici-compatible, server-side, and mesh diagnostics channels.
 - `src/utils.ts` - IDs, domain normalization, header sanitization, hook validation, timeouts, and thread messaging.

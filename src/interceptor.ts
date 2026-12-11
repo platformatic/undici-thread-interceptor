@@ -23,7 +23,7 @@ import {
   type ParsedRequestHead,
   type ParsedResponseHead
 } from './http-head-parser.ts'
-import { MessagePortDuplex, toBufferChunk } from './message-port-streams.ts'
+import { MessagePortDuplex, packBody, toBufferChunk } from './message-port-streams.ts'
 import {
   Message,
   type CoordinatorConnectMessage,
@@ -839,10 +839,13 @@ export class Interceptor {
         method: request.method,
         headers: request.headers as Record<string, string | string[] | number | undefined>
       }
+      const transferList: ArrayBuffer[] = []
 
       if (request.body) {
         if (isStreamBody(request.body)) {
           message.bodyRing = peer.bodies.send(id, request.body)
+        } else if (request.body instanceof Uint8Array) {
+          message.body = packBody([request.body], transferList)
         } else {
           message.body = request.body as RequestMessage['body']
         }
@@ -854,7 +857,7 @@ export class Interceptor {
 
       try {
         handler.onRequestStart?.(pending.controller as any, {})
-        peer.port.postMessage(message)
+        peer.port.postMessage(message, transferList)
         await responsePromise
       } catch (error) {
         peer.pending.delete(id)
