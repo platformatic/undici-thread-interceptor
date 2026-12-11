@@ -6,10 +6,15 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { MessageChannel, threadId, type MessagePort } from 'node:worker_threads'
 import { Agent, interceptors, request } from 'undici'
 
+import { BodyTransport } from '../src/body-transport.ts'
 import { ConnectTimeoutError, Interceptor, createCoordinator, createInterceptor, createServer } from '../src/index.ts'
-import { MessagePortWritable } from '../src/message-port-streams.ts'
 import { Message, type CoordinatorConnectMessage, type RequestMessage } from '../src/protocol.ts'
 import { createAgent, createMesh, createWorkerServer, requestWithTimeout, waitForMeshServers } from './helper.ts'
+
+interface OrphanedBody {
+  sourceClosed: Promise<unknown>
+  source: Readable
+}
 
 let directCounter = 0
 
@@ -28,6 +33,27 @@ function requestMessage (id: string): RequestMessage {
     method: 'GET',
     headers: {}
   }
+}
+
+// Resolves with the next message of a type, skipping the signals of the bodies in transit.
+function nextMessage<T> (port: MessagePort, type: string): Promise<T> {
+  const { promise, resolve } = Promise.withResolvers<T>()
+  const onMessage = (value: unknown): void => {
+    if ((value as { type?: string }).type === type) {
+      port.off('message', onMessage)
+      resolve(value as T)
+    }
+  }
+
+  port.on('message', onMessage)
+  return promise
+}
+
+// What a server does on its side of a peer port to stream bodies.
+function peerBodies (port: MessagePort): BodyTransport {
+  const bodies = new BodyTransport(port)
+  port.on('message', value => bodies.handle(value as { type?: string }))
+  return bodies
 }
 
 async function waitForServer (interceptor: Interceptor, origin: string): Promise<void> {
@@ -192,8 +218,7 @@ test('server direct peer paths handle invalid messages and inject errors', async
   const bodyPeer = new MessageChannel()
   bodyServer.addPeer(bodyPeer.port1, 'interceptor-1')
   bodyPeer.port2.postMessage({ ...requestMessage('body'), body: new Uint8Array(Buffer.from('hello')) })
-  const [bodyResponse] = (await once(bodyPeer.port2, 'message')) as Array<{ body?: Buffer; bodyPort?: MessagePort }>
-  bodyResponse.bodyPort?.close()
+  await once(bodyPeer.port2, 'message')
   bodyPeer.port2.close()
 
   const noHeadersServer = createServer({
@@ -216,12 +241,8 @@ test('server direct peer paths handle invalid messages and inject errors', async
   const noHeadersPeer = new MessageChannel()
   noHeadersServer.addPeer(noHeadersPeer.port1, 'interceptor-1')
   noHeadersPeer.port2.postMessage(requestMessage('no-headers'))
-  const [noHeadersResponse] = (await once(noHeadersPeer.port2, 'message')) as Array<{
-    headers: Record<string, unknown>
-    bodyPort?: MessagePort
-  }>
+  const noHeadersResponse = await nextMessage<{ headers: Record<string, unknown> }>(noHeadersPeer.port2, Message.RESPONSE)
   deepStrictEqual(noHeadersResponse.headers, {})
-  noHeadersResponse.bodyPort?.close()
   noHeadersPeer.port2.close()
 
   const failingServer = createServer({
@@ -430,8 +451,9 @@ test('interceptor ignores peer messages without matching pending requests', asyn
   })
 
   const peer = await peerReady.promise
+  const bodies = peerBodies(peer)
   t.after(() => peer.close())
-  const [peerRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+  const peerRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
   peer.postMessage({})
   peer.postMessage({ type: Message.RESPONSE, id: 'missing', statusCode: 204, headers: {}, body: Buffer.alloc(0) })
   peer.postMessage({ type: Message.RESPONSE, id: peerRequest.id, statusCode: 204, headers: {}, body: Buffer.alloc(0) })
@@ -449,7 +471,7 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         arrayDone.resolve()
       }
     })
-    const [arrayRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const arrayRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
     peer.postMessage({
       type: Message.RESPONSE,
       id: arrayRequest.id,
@@ -472,7 +494,7 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         stringDone.resolve()
       }
     })
-    const [stringRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const stringRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
     peer.postMessage({
       type: Message.RESPONSE,
       id: stringRequest.id,
@@ -497,12 +519,14 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         streamedDone.resolve()
       }
     })
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
-    const transferable = MessagePortWritable.asTransferable(Readable.from(['ok']))
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, Readable.from(['ok']))
+    })
     await streamedDone.promise
   }
 
@@ -517,12 +541,14 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         dataErrorDone.resolve()
       }
     })
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
-    const transferable = MessagePortWritable.asTransferable(Readable.from(['ok']))
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, Readable.from(['ok']))
+    })
     await dataErrorDone.promise
   }
 
@@ -537,12 +563,14 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         endErrorDone.resolve()
       }
     })
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
-    const transferable = MessagePortWritable.asTransferable(Readable.from(['ok']))
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, Readable.from(['ok']))
+    })
     await endErrorDone.promise
   }
 
@@ -554,18 +582,21 @@ test('interceptor ignores peer messages without matching pending requests', asyn
         remoteErrorDone.resolve()
       }
     })
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
-    const channel = new MessageChannel()
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: channel.port1 },
-      [channel.port1]
-    )
-    channel.port2.postMessage({ err: new Error('stream body failed') })
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
+    const source = new Readable({ read () {} })
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, source)
+    })
+    source.destroy(new Error('stream body failed'))
     await remoteErrorDone.promise
   }
 })
 
-test('closes orphaned response body ports so the sender can release buffered data', async t => {
+test('gives up orphaned response bodies so the sender can release buffered data', async t => {
   const meshId = directMeshId('orphaned-body-ports')
   const coordinator = createCoordinator({ meshId })
   t.after(() => coordinator.destroy())
@@ -622,23 +653,19 @@ test('closes orphaned response body ports so the sender can release buffered dat
   const request = { origin: 'http://orphaned.local', path: '/', method: 'GET', headers: {} }
 
   // Each subtest streams the response body from a source that never ends: the
-  // sender keeps buffering until the receiving side tears the port down, so the
+  // sender keeps writing until the receiving side gives the body up, so the
   // source being destroyed is the observable proof that teardown propagated.
-  function orphanedBody (t: TestContext): {
-    sourceClosed: Promise<unknown>
-    transferable: ReturnType<typeof MessagePortWritable.asTransferable>
-  } {
+  function orphanedBody (t: TestContext): OrphanedBody {
     const source = new Readable({ read () {} })
     source.push('never delivered')
     // The teardown destroys the source with an error: swallow it and observe
     // 'close', which fires in both the error and the plain-close paths.
     source.on('error', () => {})
-    // A subtest that fails would otherwise leave its orphaned channel open,
+    // A subtest that fails would otherwise leave its orphaned source open,
     // which keeps the event loop alive and turns a red test into a hanging one.
     t.after(() => source.destroy())
     const sourceClosed = requestWithTimeout(new Promise<void>(resolve => source.once('close', resolve)), 2000)
-    const transferable = MessagePortWritable.asTransferable(source)
-    return { sourceClosed, transferable }
+    return { sourceClosed, source }
   }
 
   await t.test('a response that arrives after the request timed out has no consumer', async t => {
@@ -656,14 +683,18 @@ test('closes orphaned response body ports so the sender can release buffered dat
     })
 
     const peer = await peerConnected
-    const [lateRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const bodies = peerBodies(peer)
+    const lateRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
     await requestWithTimeout(timedOut.promise, 2000)
 
-    const { sourceClosed, transferable } = orphanedBody(t)
-    peer.postMessage(
-      { type: Message.RESPONSE, id: lateRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const { sourceClosed, source } = orphanedBody(t)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: lateRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(lateRequest.id, source)
+    })
     await sourceClosed
   })
 
@@ -683,13 +714,17 @@ test('closes orphaned response body ports so the sender can release buffered dat
     })
 
     const peer = await peerConnected
-    const [abortedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const bodies = peerBodies(peer)
+    const abortedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
 
-    const { sourceClosed, transferable } = orphanedBody(t)
-    peer.postMessage(
-      { type: Message.RESPONSE, id: abortedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const { sourceClosed, source } = orphanedBody(t)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: abortedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(abortedRequest.id, source)
+    })
     await sourceClosed
     await requestWithTimeout(aborted.promise, 2000)
   })
@@ -710,13 +745,17 @@ test('closes orphaned response body ports so the sender can release buffered dat
     })
 
     const peer = await peerConnected
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const bodies = peerBodies(peer)
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
 
-    const { sourceClosed, transferable } = orphanedBody(t)
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const { sourceClosed, source } = orphanedBody(t)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, source)
+    })
     await requestWithTimeout(errored.promise, 2000)
     await sourceClosed
   })
@@ -726,8 +765,8 @@ test('closes orphaned response body ports so the sender can release buffered dat
     const peerConnected = connectPeer(t, interceptor)
 
     // Abort reasons come from the caller and are not always structured-cloneable:
-    // failing to forward one must not leave the port, and the buffered body
-    // behind it, alive.
+    // failing to forward one must not leave the body, and the source behind
+    // it, alive.
     const reason = new Error('aborted with an unclonable reason', { cause: { notCloneable: () => {} } })
     const errored = Promise.withResolvers<void>()
     interceptor.dispatch(() => false, { ...request } as any, {
@@ -740,13 +779,17 @@ test('closes orphaned response body ports so the sender can release buffered dat
     })
 
     const peer = await peerConnected
-    const [streamedRequest] = (await once(peer, 'message')) as Array<{ id: string }>
+    const bodies = peerBodies(peer)
+    const streamedRequest = await nextMessage<{ id: string }>(peer, Message.REQUEST)
 
-    const { sourceClosed, transferable } = orphanedBody(t)
-    peer.postMessage(
-      { type: Message.RESPONSE, id: streamedRequest.id, statusCode: 200, headers: {}, bodyPort: transferable.port },
-      transferable.transferList
-    )
+    const { sourceClosed, source } = orphanedBody(t)
+    peer.postMessage({
+      type: Message.RESPONSE,
+      id: streamedRequest.id,
+      statusCode: 200,
+      headers: {},
+      bodyRing: bodies.send(streamedRequest.id, source)
+    })
     await requestWithTimeout(errored.promise, 2000)
     await sourceClosed
   })

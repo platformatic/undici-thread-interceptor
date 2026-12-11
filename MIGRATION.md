@@ -255,7 +255,7 @@ v2 preserves v1-visible body behavior for common request and response payloads:
 - response stream errors
 - aborted requests
 
-Request bodies with large or unknown length are transferred through `MessagePort` streams.
+Streamed request bodies, and response bodies with large or unknown length, are copied through rings on `SharedArrayBuffer`s shared by the two threads.
 
 Hop-by-hop request headers are sanitized before server injection. Nullish headers are filtered before the server receives the request.
 

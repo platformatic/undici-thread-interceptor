@@ -1064,3 +1064,85 @@ test('interceptor close waits for cross-worker mesh acknowledgement', async t =>
   await closing
   strictEqual(closed, true)
 })
+
+test('server close waits for a response body in transit', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'close-body-in-transit')
+  const release = Promise.withResolvers<void>()
+  const server = createServer({
+    meshId,
+    coordinatorThreadId,
+    serverId: 'server-1',
+    domain: 'close-body.local',
+    server (_req: any, res: any) {
+      res.write('first')
+      release.promise.then(() => res.end('last'))
+    }
+  })
+  t.after(() => server.close())
+  await server.ready
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:close-body.local', 1)
+
+  const { statusCode, body } = await request('http://close-body.local', { dispatcher: agent })
+  strictEqual(statusCode, 200)
+
+  // The response was sent, but its body still needs the peer port for its signals.
+  let closed = false
+  const closing = server.close().then(() => {
+    closed = true
+  })
+  await sleep(100)
+  strictEqual(closed, false)
+
+  release.resolve()
+  strictEqual(await body.text(), 'firstlast')
+  await requestWithTimeout(closing, 2000)
+})
+
+test('server close cuts off a response body that does not end', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'close-endless-body')
+  const server = createServer({
+    meshId,
+    coordinatorThreadId,
+    serverId: 'server-1',
+    domain: 'close-endless.local',
+    bodyDrainTimeout: 50,
+    server (_req: any, res: any) {
+      res.write('first')
+    }
+  })
+  t.after(() => server.close())
+  await server.ready
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:close-endless.local', 1)
+
+  const { body } = await request('http://close-endless.local', { dispatcher: agent })
+  await requestWithTimeout(server.close(), 2000)
+
+  await rejects(body.text(), { message: 'message port closed' })
+})
+
+test('interceptor close lets a response body in transit complete', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'interceptor-close-body')
+  const release = Promise.withResolvers<void>()
+  const server = createServer({
+    meshId,
+    coordinatorThreadId,
+    serverId: 'server-1',
+    domain: 'interceptor-close-body.local',
+    server (_req: any, res: any) {
+      res.write('first')
+      release.promise.then(() => res.end('last'))
+    }
+  })
+  t.after(() => server.close())
+  await server.ready
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:interceptor-close-body.local', 1)
+
+  const { body } = await request('http://interceptor-close-body.local', { dispatcher: agent })
+  await interceptor.close()
+
+  release.resolve()
+  strictEqual(await requestWithTimeout(body.text(), 2000), 'firstlast')
+})

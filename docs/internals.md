@@ -237,6 +237,11 @@ existing operation, and disconnected recipients are removed from pending sets.
 | `RESPONSE`        | server to interceptor        | Carries response headers and an inline or streamed body.         |
 | `UPGRADE`         | interceptor to server        | Transfers an HTTP upgrade socket port and request metadata.      |
 | `ERROR`           | server to interceptor        | Carries a server-side request or handler error.                  |
+| `BODY_RING`       | writer to reader             | Shares a ring the sender writes bodies to, or withdraws it.      |
+| `BODY_WAKE`       | writer to reader             | Wakes a reader that went to sleep on an empty ring.              |
+| `BODY_RESUME`     | reader to writer             | Resumes a writer that went to sleep on a full ring.              |
+| `BODY_ABORT`      | reader to writer             | Reports that the reader gave the body up.                        |
+| `BODY_ERROR`      | writer to reader             | Reports that the writer failed before the end of the body.       |
 
 Coordinator membership ports and request peer ports are separate. Closing one
 does not itself close the other.
@@ -271,27 +276,65 @@ Server targets may be:
 Server response failures become `ERROR` messages. The interceptor invokes
 `onError` hooks and the dispatch handler's `onResponseError` callback.
 
-## Bodies and MessagePort Streams
+## Bodies and Shared Rings
 
 `MAX_BODY` is `32 * 1024` bytes.
 
 Small, known-length response bodies are transferred inline in `RESPONSE.body`.
-Unknown-length or larger bodies use a transferred `bodyPort`.
+Unknown-length or larger bodies, and request bodies given as streams, travel
+through a ring and the message carries its index in `bodyRing`.
 
-Request and response streams use the stream classes in
-`src/message-port-streams.ts`. Their control messages are:
+A ring (`src/shared-ring.ts`) is a circular buffer of 64 KiB on a
+`SharedArrayBuffer`, with one writer thread and one reader thread. The bytes
+are copied into the ring and out of it, and are never cloned by `postMessage`.
+Its header holds:
 
-- `chunks`: data available for reading.
-- `more`: the consumer grants more write/read credit.
-- `fin`: end-of-stream.
-- `err`: stream failure.
+- `head` and `tail`: free-running counters, stored only by the reader and only
+  by the writer respectively. Storing `tail` publishes bytes; storing `head`
+  gives the space back.
+- `readerWaiting` and `writerWaiting`: raised by a side before it goes to
+  sleep.
+- `state`: open, finished by the writer, aborted by the writer, or released by
+  the reader.
 
-The stream implementation uses explicit credit to avoid unbounded buffering.
-Closing or destroying one side propagates termination to the other side and
-releases its port.
+Messages are needed only when a side sleeps:
 
-`MessagePortDuplex` is used for upgraded sockets. It provides bidirectional
-streaming and does not represent a TCP socket itself.
+- The writer copies what fits. If the reader is sleeping it sends `BODY_WAKE`.
+  If the ring is full it keeps the write pending, which applies the stream
+  backpressure to the producer, until `BODY_RESUME` arrives.
+- The reader copies everything available into one buffer. On an empty ring it
+  looks again for four turns of the event loop, then goes to sleep. After a
+  read that leaves at least half of the ring free it sends `BODY_RESUME` to a
+  sleeping writer. A consumer that does not read does not drain the ring.
+- The end of the body is the `finished` state, not a message.
+
+A side that raises its flag looks at the ring once more, and the other side
+moves its counter before it looks at the flag, so a signal can be sent twice
+but is never missed.
+
+`BodyTransport` (`src/body-transport.ts`) runs this protocol for one peer port,
+in both directions. Each side owns a pool of the rings it writes to and
+announces every new ring once with `BODY_RING`. The reader releases a ring by
+marking its header, and the pool reuses a ring once the local writer has left
+it and the reader has released it, which also holds for aborted bodies. Rings
+that a quieter load no longer needs are withdrawn after about ten seconds.
+
+A reader that is destroyed, or a body nobody takes, sends `BODY_ABORT`, and the
+writer destroys its source with the given reason or a `BodyAbortedError`. A
+writer that fails marks the ring as aborted and sends `BODY_ERROR` with the
+reason. When the peer port closes, the bodies that are not complete fail with
+`message port closed`, while a body that is already all in its ring is still
+delivered.
+
+The signals of a body travel on the peer port, so the port stays referenced
+while a body is in transit and is closed only afterwards: `Server.close()`
+waits for the bodies in transit, up to `bodyDrainTimeout`, and
+`Interceptor.close()` defers the closing of a peer port that still carries
+bodies.
+
+`MessagePortDuplex` (`src/message-port-streams.ts`) is used for upgraded
+sockets. It provides bidirectional streaming over a transferred port and does
+not represent a TCP socket itself.
 
 ## Dispatch Index and Shutdown Boundary
 
@@ -339,10 +382,11 @@ The close sequence is:
 4. Establish peer drain barriers.
 4. Admit or reject pending upgrades using their dispatch boundaries.
 5. Wait for the request queue and active request handlers.
-6. Wait for established upgrade sockets up to `upgradeDrainTimeout`.
-7. Destroy remaining sockets with a server-closed error.
-8. Send `PEER_DISCONNECT` and close peer ports.
-9. Close the coordinator port and remove the process worker-message listener.
+6. Wait for the streamed bodies in transit up to `bodyDrainTimeout`.
+7. Wait for established upgrade sockets up to `upgradeDrainTimeout`.
+8. Destroy remaining sockets with a server-closed error.
+9. Send `PEER_DISCONNECT` and close peer ports.
+10. Close the coordinator port and remove the process worker-message listener.
 
 The request queue waits for the handler promise, not merely for the callback to
 start. This makes queue drain completion include active request work.

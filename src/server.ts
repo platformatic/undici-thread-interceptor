@@ -3,9 +3,10 @@ import type { Readable } from 'node:stream'
 import type { MessagePort } from 'node:worker_threads'
 import { MessageChannel, threadId } from 'node:worker_threads'
 
+import { BodyTransport } from './body-transport.ts'
 import { channels } from './diagnostics.ts'
 import { buildFakeRequest, FakeSocket, type FakeIncomingMessage } from './fake-socket.ts'
-import { MessagePortDuplex, MessagePortReadable, MessagePortWritable } from './message-port-streams.ts'
+import { MessagePortDuplex } from './message-port-streams.ts'
 import {
   MAX_BODY,
   Message,
@@ -45,6 +46,9 @@ export interface ServerOptions {
   // How long close() waits for established upgraded connections to close on
   // their own before destroying them. 0 destroys them immediately.
   upgradeDrainTimeout?: number
+  // How long close() waits for the streamed bodies in transit to complete
+  // before closing the peer ports they need. 0 does not wait.
+  bodyDrainTimeout?: number
   onRequest?: Hooks<(req: any) => void>
   onResponse?: Hooks<(req: any, res: any) => void>
   onError?: Hooks<(req: any, res: any, error: Error) => void>
@@ -75,6 +79,7 @@ export class Server {
   #metadata: unknown
   #state: State
   #peers: Map<MessagePort, string>
+  #bodies: Map<MessagePort, BodyTransport>
   #peerDrainPromises: Map<MessagePort, Promise<void>>
   #peerDrainResolvers: Map<MessagePort, () => void>
   #peerDrainBoundaries: Map<MessagePort, number>
@@ -109,6 +114,7 @@ export class Server {
     this.#metadata = options.metadata
     this.#state = options.paused ? 'paused' : 'available'
     this.#peers = new Map()
+    this.#bodies = new Map()
     this.#peerDrainPromises = new Map()
     this.#peerDrainResolvers = new Map()
     this.#peerDrainBoundaries = new Map()
@@ -185,7 +191,8 @@ export class Server {
     const active = this.#referenced || this.#operations.size > 0 || this.#queue.size() > 0 || this.#closePromise !== null
     this.#port[active ? 'ref' : 'unref']()
     for (const port of this.#peers.keys()) {
-      port[this.#referenced ? 'ref' : 'unref']()
+      // The signals of a body in transit arrive on the port, which must not let the thread exit meanwhile.
+      port[this.#referenced || this.#bodies.get(port)?.active ? 'ref' : 'unref']()
     }
   }
 
@@ -271,9 +278,14 @@ export class Server {
       threadId
     }
 
+    const bodies = new BodyTransport(port, () => this.#updateRef())
     this.#peers.set(port, interceptorId)
+    this.#bodies.set(port, bodies)
     port.on('message', value => this.#onPeerMessage(port, value))
     port.on('close', () => {
+      this.#bodies.delete(port)
+      bodies.destroy(new Error('message port closed'))
+
       const interceptorId = this.#peers.get(port)
       if (!interceptorId) {
         return
@@ -354,6 +366,17 @@ export class Server {
     this.#activeSockets.clear()
   }
 
+  // The bodies in transit need the peer ports for their signals, so the ports are closed after them. A body
+  // that does not end in time is cut off.
+  async #drainBodies (): Promise<void> {
+    const timeout = this.#options.bodyDrainTimeout ?? 30_000
+
+    if (timeout > 0) {
+      const waits = Array.from(this.#bodies.values(), bodies => bodies.idle())
+      await executeWithTimeout(Promise.all(waits), timeout)
+    }
+  }
+
   #closePeers (): void {
     for (const [port, interceptorId] of this.#peers) {
       const diagnostics = this.#peerDiagnostics(interceptorId)
@@ -384,6 +407,7 @@ export class Server {
       }
       await this.#queue.drained()
       await Promise.allSettled(this.#activeRequests)
+      await this.#drainBodies()
       await this.#drainSockets()
     } finally {
       try {
@@ -432,6 +456,10 @@ export class Server {
 
   #onPeerMessage (port: MessagePort, value: unknown): void {
     const message = value as { type?: string }
+
+    if (this.#bodies.get(port)?.handle(message)) {
+      return
+    }
 
     if (message.type === Message.PEER_DISCONNECT) {
       const interceptorId = this.#peers.get(port)
@@ -669,7 +697,18 @@ export class Server {
   }
 
   async #handleRequest (port: MessagePort, message: RequestMessage, rejected: boolean): Promise<void> {
+    const bodies = this.#bodies.get(port)
+
+    // The peer left while the request was queued: its streamed body cannot be read anymore.
+    if (message.bodyRing !== undefined && !bodies) {
+      return
+    }
+
     if (rejected || (!this.#draining && this.#state !== 'available') || !this.#server || this.#getMode() === 'tcp') {
+      if (message.bodyRing !== undefined) {
+        bodies!.discard(message.id, message.bodyRing)
+      }
+
       port.postMessage({
         type: Message.RESPONSE,
         id: message.id,
@@ -682,7 +721,7 @@ export class Server {
       return
     }
 
-    const body = message.bodyPort ? new MessagePortReadable({ port: message.bodyPort }) : message.body
+    const body = message.bodyRing !== undefined ? bodies!.receive(message.id, message.bodyRing) : message.body
     const headers: Record<string, string | string[] | number> = {}
 
     for (const [key, value] of Object.entries(message.headers)) {
@@ -770,17 +809,22 @@ export class Server {
     }
     const contentLength = headers['content-length']
     const length = contentLength === undefined ? undefined : Number(contentLength)
-    const transferList: MessagePort[] = []
 
     if (length !== undefined && length >= 0 && length < MAX_BODY) {
       message.body = await this.#collectBody(res.stream())
     } else {
-      const transferable = MessagePortWritable.asTransferable(res.stream())
-      message.bodyPort = transferable.port
-      transferList.push(...transferable.transferList)
+      const bodies = this.#bodies.get(port)
+
+      // The peer left while the request was running: nobody is waiting for the response.
+      if (!bodies) {
+        res.stream().destroy()
+        return
+      }
+
+      message.bodyRing = bodies.send(id, res.stream())
     }
 
-    port.postMessage(message, transferList)
+    port.postMessage(message)
   }
 
   async #collectBody (stream: Readable): Promise<Buffer> {

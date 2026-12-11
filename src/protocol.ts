@@ -23,6 +23,11 @@ export const Message = {
   REQUEST: 'undici-thread-interceptor.request',
   RESPONSE: 'undici-thread-interceptor.response',
   UPGRADE: 'undici-thread-interceptor.upgrade',
+  BODY_RING: 'undici-thread-interceptor.body.ring',
+  BODY_WAKE: 'undici-thread-interceptor.body.wake',
+  BODY_RESUME: 'undici-thread-interceptor.body.resume',
+  BODY_ABORT: 'undici-thread-interceptor.body.abort',
+  BODY_ERROR: 'undici-thread-interceptor.body.error',
   ERROR: 'undici-thread-interceptor.error'
 } as const
 
@@ -143,7 +148,8 @@ export interface RequestMessage {
   query?: Record<string, unknown>
   headers: Record<string, string | string[] | number | undefined>
   body?: Buffer | Uint8Array | string
-  bodyPort?: MessagePort
+  // Index of the ring, announced by the interceptor on this port, that carries a streamed body.
+  bodyRing?: number
 }
 
 export interface ResponseMessage {
@@ -153,7 +159,30 @@ export interface ResponseMessage {
   statusMessage?: string
   headers?: Record<string, string | string[] | number | undefined>
   body?: Buffer | Uint8Array | string
-  bodyPort?: MessagePort
+  // Index of the ring, announced by the server on this port, that carries a streamed body.
+  bodyRing?: number
+}
+
+// Shares a ring the sender will write bodies to, or without a buffer tells the receiver to forget it.
+export interface BodyRingMessage {
+  type: typeof Message.BODY_RING
+  index: number
+  buffer?: SharedArrayBuffer
+}
+
+// BODY_WAKE goes to the reader of a body and BODY_RESUME to its writer, when they sleep on the ring.
+// BODY_ABORT tells the writer that the reader gave up and BODY_ERROR tells the reader that the writer failed.
+// A request and its response share the id: the role of the receiver tells which body is meant. BODY_ERROR
+// also carries the index of the ring, for a reader that does not exist yet.
+export interface BodySignalMessage {
+  type:
+    | typeof Message.BODY_WAKE
+    | typeof Message.BODY_RESUME
+    | typeof Message.BODY_ABORT
+    | typeof Message.BODY_ERROR
+  id: string
+  index?: number
+  error?: Error
 }
 
 export interface UpgradeMessage {

@@ -417,13 +417,14 @@ interface ServerOptions {
   bootstrapTimeout?: number
   upgrade?: (req, socket, head) => void
   upgradeDrainTimeout?: number
+  bodyDrainTimeout?: number
   onRequest?: Hook | Hook[]
   onResponse?: Hook | Hook[]
   onError?: Hook | Hook[]
 }
 ```
 
-`serverId` defaults to a `crypto.randomUUID()` value. `coordinatorThreadId` defaults to `0`. `server` can be a Fastify instance, a Node `http.Server`, an Express/Koa-style handler accepted by `light-my-request`, or a TCP target address string. `upgrade` overrides upgrade delivery; otherwise upgrades are emitted on the registered server's `'upgrade'` event (or its `.server` property for Fastify). `upgradeDrainTimeout` defaults to `30000`.
+`serverId` defaults to a `crypto.randomUUID()` value. `coordinatorThreadId` defaults to `0`. `server` can be a Fastify instance, a Node `http.Server`, an Express/Koa-style handler accepted by `light-my-request`, or a TCP target address string. `upgrade` overrides upgrade delivery; otherwise upgrades are emitted on the registered server's `'upgrade'` event (or its `.server` property for Fastify). `upgradeDrainTimeout` defaults to `30000`. `bodyDrainTimeout` is how long `server.close()` waits for the streamed request and response bodies in transit to complete; it defaults to `30000`, bodies that do not end in time fail with `message port closed`, and `0` does not wait.
 
 ### `createInterceptor(options)`
 
@@ -517,6 +518,7 @@ TCP targets are dispatched through Undici directly and do not emit synthetic thr
 
 - `NoAvailableTargetError` is thrown when a matching domain is absent from the mesh or no available target can serve it — for upgrades, that includes meshes where no target advertises the upgrade capability.
 - `ConnectTimeoutError` is thrown when the interceptor times out waiting for a thread-mode response or a WebSocket handshake response, on both the dispatcher and `createUpgradeAgent()` paths.
+- `BodyAbortedError` (`UND_TI_BODY_ABORTED`) is the reason a streamed body is destroyed with when the other thread stopped reading or writing it without giving a reason of its own.
 
 ## Migration
 
