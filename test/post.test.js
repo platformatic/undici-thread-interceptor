@@ -158,3 +158,43 @@ test('correctly handles aborted requests', async (t) => {
     body: JSON.stringify({ hello: 'world' })
   }))
 })
+
+test('POST buffer body leaves the buffer of the caller usable', async (t) => {
+  const worker = new Worker(join(__dirname, 'fixtures', 'worker1.js'))
+  t.after(() => worker.terminate())
+
+  const seen = []
+  const interceptor = createThreadInterceptor({
+    domain: '.local',
+    onClientResponse (req) {
+      seen.push(Buffer.from(req.body.buffer, req.body.byteOffset, req.body.byteLength).toString())
+    }
+  })
+  await interceptor.route('myserver', worker)
+
+  const agent = new Agent().compose(interceptor)
+
+  const json = JSON.stringify({ hello: 'world' })
+  const pooled = Buffer.from(json)
+  const owned = Buffer.alloc(pooled.byteLength)
+  pooled.copy(owned)
+  const view = new Uint8Array(new ArrayBuffer(64), 8, pooled.byteLength)
+  view.set(pooled)
+
+  for (const payload of [pooled, owned, view]) {
+    const { statusCode, body } = await request('http://myserver.local/echo-body', {
+      dispatcher: agent,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: payload,
+    })
+
+    strictEqual(statusCode, 200)
+    deepStrictEqual(await body.json(), { hello: 'world' })
+    strictEqual(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString(), json)
+  }
+
+  deepStrictEqual(seen, [json, json, json])
+})

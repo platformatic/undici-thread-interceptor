@@ -3,7 +3,7 @@
 const { test } = require('node:test')
 const { join } = require('node:path')
 const { Worker, MessageChannel } = require('node:worker_threads')
-const { MessagePortWritable, MessagePortReadable } = require('../lib/message-port-streams')
+const { MessagePortWritable, MessagePortReadable, packBody } = require('../lib/message-port-streams')
 const { once } = require('node:events')
 const { Readable } = require('node:stream')
 const { setTimeout: sleep } = require('node:timers/promises')
@@ -306,4 +306,33 @@ test('string chunks mixed with buffers are sent unchanged', async (t) => {
   writable.destroy()
   await once(writable, 'close')
   channel.port1.close()
+})
+
+test('packBody copies pooled chunks into one exact-size transferred buffer', (t) => {
+  const pooled = Buffer.from('hello')
+  t.assert.strictEqual(pooled.buffer.byteLength > pooled.byteLength, true)
+
+  const transferList = []
+  const body = packBody([pooled], transferList)
+
+  t.assert.deepStrictEqual(Buffer.from(body), Buffer.from('hello'))
+  t.assert.strictEqual(body.buffer.byteLength, 5)
+  t.assert.deepStrictEqual(transferList, [body.buffer])
+
+  const several = []
+  const packed = packBody([Buffer.alloc(2, 1), Buffer.from('ab')], several)
+
+  t.assert.deepStrictEqual(Buffer.from(packed), Buffer.from([1, 1, 97, 98]))
+  t.assert.strictEqual(packed.buffer.byteLength, 4)
+  t.assert.deepStrictEqual(several, [packed.buffer])
+})
+
+test('packBody does not transfer a chunk that owns its memory, nor an empty body', (t) => {
+  const owned = Buffer.alloc(4, 1)
+  const transferList = []
+
+  t.assert.strictEqual(packBody([owned], transferList), owned)
+  t.assert.strictEqual(packBody([], transferList).byteLength, 0)
+  t.assert.strictEqual(packBody([Buffer.from('')], transferList).byteLength, 0)
+  t.assert.deepStrictEqual(transferList, [])
 })
