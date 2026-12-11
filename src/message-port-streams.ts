@@ -234,6 +234,35 @@ export function toBufferChunk (chunk: unknown): Buffer | string {
   return Buffer.from(chunk as ArrayBuffer)
 }
 
+// Prepares a body sent inline in a message, for the same reason as above: a
+// single chunk that owns its backing ArrayBuffer is returned as is, to be
+// cloned, as its owner may still use it. Anything else is copied into an
+// exact-size buffer, which is added to the transfer list.
+export function packBody (chunks: Uint8Array[], transferList: (MessagePort | ArrayBuffer)[]): Uint8Array {
+  if (chunks.length === 1 && ownsBackingStore(chunks[0])) {
+    return chunks[0]
+  }
+
+  let total = 0
+  for (const chunk of chunks) {
+    total += chunk.byteLength
+  }
+
+  if (total === 0) {
+    return Buffer.alloc(0)
+  }
+
+  const packed = Buffer.allocUnsafeSlow(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    packed.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  transferList.push(packed.buffer as ArrayBuffer)
+  return packed
+}
+
 // Returns a Buffer that does not keep more memory alive than its own bytes:
 // a chunk that owns its backing ArrayBuffer is wrapped without copying, while
 // a view over a larger one is copied out of it.

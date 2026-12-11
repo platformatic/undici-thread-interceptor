@@ -9,6 +9,7 @@ import {
   MessagePortDuplex,
   MessagePortReadable,
   MessagePortWritable,
+  packBody,
   STREAM_WINDOW,
   toOwnedBuffer
 } from '../src/message-port-streams.ts'
@@ -206,6 +207,35 @@ test('toOwnedBuffer wraps exact-size chunks and copies partial views', () => {
   strictEqual(copied.buffer === view.buffer, false)
   deepStrictEqual(copied, Buffer.from([7, 7, 7, 7]))
   deepStrictEqual(toOwnedBuffer('hello'), Buffer.from('hello'))
+})
+
+test('packBody copies pooled chunks into one exact-size transferred buffer', () => {
+  const pooled = Buffer.from('hello')
+  strictEqual(pooled.buffer.byteLength > pooled.byteLength, true)
+
+  const transferList: ArrayBuffer[] = []
+  const body = packBody([pooled], transferList)
+
+  deepStrictEqual(Buffer.from(body), Buffer.from('hello'))
+  strictEqual(body.buffer.byteLength, 5)
+  deepStrictEqual(transferList, [body.buffer])
+
+  const several: ArrayBuffer[] = []
+  const packed = packBody([Buffer.alloc(2, 1), Buffer.from('ab')], several)
+
+  deepStrictEqual(Buffer.from(packed), Buffer.from([1, 1, 97, 98]))
+  strictEqual(packed.buffer.byteLength, 4)
+  deepStrictEqual(several, [packed.buffer])
+})
+
+test('packBody does not transfer a chunk that owns its memory, nor an empty body', () => {
+  const owned = Buffer.alloc(4, 1)
+  const transferList: ArrayBuffer[] = []
+
+  strictEqual(packBody([owned], transferList), owned)
+  strictEqual(packBody([], transferList).byteLength, 0)
+  strictEqual(packBody([Buffer.from('')], transferList).byteLength, 0)
+  deepStrictEqual(transferList, [])
 })
 
 test('MessagePortReadable receives data written before reading starts', async () => {

@@ -18,6 +18,10 @@ import { Agent, request, type Dispatcher } from 'undici'
 
 const scenarios: Record<string, string> = {
   inline: 'size=1000&groups=1&length=1',
+  // post=<bytes>: the gateway calls the service with a JSON body of that size
+  // and gets a small JSON response, like a service-to-service call.
+  'post-small': 'post=300',
+  'post-medium': 'post=8000',
   small: 'size=47000&groups=2',
   'small-paced': 'size=47000&groups=2&delay=30',
   medium: 'size=100000&groups=8',
@@ -102,8 +106,19 @@ async function runChild (target: string, scenario: string): Promise<void> {
     upstream = `http://${domain}`
   }
 
+  const postFiller = 'x'.repeat(1 << 20)
   const gateway = createHttpServer((req, res) => {
-    request(upstream + req.url, { dispatcher }).then(upstreamRes => {
+    const post = /[?&]post=(\d+)/.exec(req.url!)
+    const options = post
+      ? {
+          dispatcher,
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          // Like most small buffers, this one comes from the Buffer pool.
+          body: Buffer.from(JSON.stringify({ items: postFiller.slice(0, Number(post[1])) }))
+        }
+      : { dispatcher }
+    request(upstream + (post ? '/json' : req.url), options).then(upstreamRes => {
       res.writeHead(upstreamRes.statusCode, { 'content-type': 'text/html' })
       pipeline(upstreamRes.body, res, () => {})
     }, error => {
