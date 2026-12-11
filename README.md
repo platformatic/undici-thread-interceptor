@@ -353,6 +353,7 @@ It's possible to set some simple **synchronous** functions as hooks:
 - `onClientResponse(req, res, clientCtx)`
 - `onClientResponseEnd(req, res, clientCtx)`
 - `onClientError(req, res, clientCtx, error)`
+- `selectTarget(targets, hostname, opts)`
 
 The `clientCtx` is used to pass through hooks calls objects which cannot be set on request
 (which is then sent through `postMessage`, so it might be not serializable).
@@ -368,6 +369,42 @@ Use this hook to implement security policies and control which threads can commu
 #### `onError` hook
 
 The `onError` hook is trigger when some communication error (typically timeouts) happen between worker threads. It receives the error as its only parameter. The error contains several properties furtherly describing the error.
+
+#### `selectTarget` hook
+
+By default the requests for a hostname are distributed among its worker threads in round-robin. The `selectTarget` hook replaces that choice, for instance to send each request to the least busy thread.
+
+Unlike the other hooks it is a single function rather than a list of them. It receives:
+
+- `targets`: the threads which are ready to serve the hostname, in round-robin order. The first one is the thread the request would go to without the hook. Each target has:
+  - `threadId`: the id of the worker thread.
+  - `inflight`: how many requests the current thread sent to that target which have not completed yet. A request stops counting when its response body ends or when it fails, so a response which is still being streamed counts for as long as it lasts, including long-lived ones such as server-sent events. It only accounts for the requests of the current thread, as each thread has its own interceptor.
+- `hostname`: the lower-case hostname of the request.
+- `opts`: the options of the request, as received by the dispatcher.
+
+It must return one of the `targets`. When it returns anything else the request goes to the first target, which means plain round-robin.
+
+```javascript
+const interceptor = createThreadInterceptor({
+  domain: ".local",
+  // Sends each request to the thread with fewer requests in flight
+  selectTarget: (targets) => {
+    let selected = targets[0];
+
+    for (const target of targets) {
+      if (target.inflight < selected.inflight) {
+        selected = target;
+      }
+    }
+
+    return selected;
+  },
+});
+```
+
+The hook is called for every request to a hostname with at least one ready target, even when there is only one. It can be passed to both `createThreadInterceptor` and `wire`, and it applies to the requests sent by the thread it is set in.
+
+The `targets` array is reused across calls, so it must not be used after the hook returns.
 
 #### Client hooks
 
