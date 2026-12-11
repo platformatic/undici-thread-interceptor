@@ -28,7 +28,7 @@
   "dependencies": {
     "fastq": "^1.19.1",
     "hyperid": "^4.0.0",
-    "light-my-request": "^6.5.1",
+    "light-my-request": "^6.8.4",
     "undici": "^7.0.0"
   },
   "devDependencies": {
