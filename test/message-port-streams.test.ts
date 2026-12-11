@@ -133,6 +133,34 @@ test('MessagePortWritable does not detach chunks that own their memory', async (
   channel.port1.close()
 })
 
+test('MessagePortWritable packs several chunks that own their memory', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const first = Buffer.alloc(16, 'a')
+  const second = Buffer.alloc(8, 'b')
+
+  strictEqual(first.buffer.byteLength, first.byteLength)
+  strictEqual(second.buffer.byteLength, second.byteLength)
+
+  writable.cork()
+  writable.write(first)
+  writable.write(second)
+  writable.uncork()
+
+  const [message] = await once(channel.port1, 'message')
+
+  strictEqual(message.chunks.length, 1)
+  strictEqual(message.chunks[0].buffer.byteLength, 24)
+  deepStrictEqual(Buffer.from(message.chunks[0]), Buffer.concat([first, second]))
+  // The chunks are copied, not detached.
+  deepStrictEqual(first, Buffer.alloc(16, 'a'))
+  deepStrictEqual(second, Buffer.alloc(8, 'b'))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
 test('toOwnedBuffer wraps exact-size chunks and copies partial views', () => {
   const exact = new Uint8Array([1, 2, 3])
   const wrapped = toOwnedBuffer(exact)
