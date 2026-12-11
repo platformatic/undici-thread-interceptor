@@ -210,3 +210,72 @@ test('delayed read', async (t) => {
 
   await exited
 })
+
+test('pooled chunks are sent as one exact-size buffer', async (t) => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  // Buffer.from(string) allocates small buffers from the shared Buffer pool.
+  const first = Buffer.from('Hello, ')
+  const second = Buffer.from('World!')
+
+  t.assert.ok(first.buffer.byteLength > first.byteLength)
+
+  writable.cork()
+  writable.write(first)
+  writable.write(second)
+  writable.uncork()
+
+  const [message] = await once(channel.port1, 'message')
+
+  t.assert.equal(message.chunks.length, 1)
+  t.assert.equal(message.chunks[0].buffer.byteLength, first.byteLength + second.byteLength)
+  t.assert.equal(Buffer.from(message.chunks[0]).toString(), 'Hello, World!')
+  // The pool must not be detached by the transfer.
+  t.assert.equal(first.toString(), 'Hello, ')
+  t.assert.equal(second.toString(), 'World!')
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('chunks that own their memory are not detached', async (t) => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const chunk = Buffer.alloc(16, 'a')
+
+  t.assert.equal(chunk.buffer.byteLength, chunk.byteLength)
+
+  writable.write(chunk)
+
+  const [message] = await once(channel.port1, 'message')
+
+  t.assert.equal(message.chunks.length, 1)
+  t.assert.equal(message.chunks[0].buffer.byteLength, 16)
+  t.assert.equal(chunk.byteLength, 16)
+  t.assert.equal(chunk.toString(), 'a'.repeat(16))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
+test('string chunks mixed with buffers are sent unchanged', async (t) => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+
+  writable.cork()
+  writable.write('Hello, ')
+  writable.write(Buffer.from('World!'))
+  writable.uncork()
+
+  const [message] = await once(channel.port1, 'message')
+
+  t.assert.equal(message.chunks.length, 2)
+  t.assert.equal(message.chunks[0], 'Hello, ')
+  t.assert.equal(Buffer.from(message.chunks[1]).toString(), 'World!')
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
