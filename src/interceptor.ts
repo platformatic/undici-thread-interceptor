@@ -27,6 +27,7 @@ import {
   MessagePortReadable,
   MessagePortWritable,
   toBufferChunk,
+  packBody,
   toOwnedBuffer
 } from './message-port-streams.ts'
 import {
@@ -828,13 +829,15 @@ export class Interceptor {
         method: request.method,
         headers: request.headers as Record<string, string | string[] | number | undefined>
       }
-      const transferList: MessagePort[] = []
+      const transferList: (MessagePort | ArrayBuffer)[] = []
 
       if (request.body) {
         if (isStreamBody(request.body)) {
           const transferable = MessagePortWritable.asTransferable(request.body)
           message.bodyPort = transferable.port
           transferList.push(...transferable.transferList)
+        } else if (request.body instanceof Uint8Array) {
+          message.body = packBody([request.body], transferList)
         } else {
           message.body = request.body as RequestMessage['body']
         }

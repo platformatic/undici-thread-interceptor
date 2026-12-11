@@ -204,6 +204,33 @@ test('POST string body', async t => {
   deepStrictEqual(await body.json(), { hello: 'world' })
 })
 
+test('POST buffer body leaves the buffer of the caller usable', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'post-buffer')
+  await createWorkerServer(t, { meshId, coordinatorThreadId, serverId: 'server-1', domain: 'post-buffer.local' })
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:post-buffer.local', 1)
+
+  const json = JSON.stringify({ hello: 'world' })
+  const pooled = Buffer.from(json)
+  const owned = Buffer.alloc(pooled.byteLength)
+  pooled.copy(owned)
+  const view = new Uint8Array(new ArrayBuffer(64), 8, pooled.byteLength)
+  view.set(pooled)
+
+  for (const payload of [pooled, owned, view]) {
+    const { statusCode, body } = await request('http://post-buffer.local/echo-body', {
+      dispatcher: agent,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload
+    })
+
+    strictEqual(statusCode, 200)
+    deepStrictEqual(await body.json(), { hello: 'world' })
+    strictEqual(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString(), json)
+  }
+})
+
 test('POST stream body', async t => {
   const { meshId, coordinatorThreadId } = await createMesh(t, 'post-stream')
   await createWorkerServer(t, { meshId, coordinatorThreadId, serverId: 'server-1', domain: 'post-stream.local' })

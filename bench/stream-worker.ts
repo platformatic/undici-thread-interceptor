@@ -73,6 +73,10 @@ app.get('/stream', (request, reply) => {
   return reply.send(Readable.from(generate(), { objectMode: false }))
 })
 
+app.post('/json', request => {
+  return { ok: true, received: (request.body as { items: string }).items.length }
+})
+
 await app.listen({ port: 0, host: '127.0.0.1' })
 const address = app.server.address() as { port: number }
 
