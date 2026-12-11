@@ -260,6 +260,34 @@ test('chunks that own their memory are not detached', async (t) => {
   channel.port1.close()
 })
 
+test('several chunks that own their memory are packed', async (t) => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const first = Buffer.alloc(16, 'a')
+  const second = Buffer.alloc(8, 'b')
+
+  t.assert.equal(first.buffer.byteLength, first.byteLength)
+  t.assert.equal(second.buffer.byteLength, second.byteLength)
+
+  writable.cork()
+  writable.write(first)
+  writable.write(second)
+  writable.uncork()
+
+  const [message] = await once(channel.port1, 'message')
+
+  t.assert.equal(message.chunks.length, 1)
+  t.assert.equal(message.chunks[0].buffer.byteLength, 24)
+  t.assert.equal(Buffer.from(message.chunks[0]).toString(), 'a'.repeat(16) + 'b'.repeat(8))
+  // The chunks are copied, not detached.
+  t.assert.equal(first.toString(), 'a'.repeat(16))
+  t.assert.equal(second.toString(), 'b'.repeat(8))
+
+  writable.destroy()
+  await once(writable, 'close')
+  channel.port1.close()
+})
+
 test('string chunks mixed with buffers are sent unchanged', async (t) => {
   const channel = new MessageChannel()
   const writable = new MessagePortWritable({ port: channel.port2 })
