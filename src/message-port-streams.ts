@@ -93,21 +93,18 @@ class ChunkSender {
       this.#batch.push(chunk)
     }
 
-    // Everything written during one turn of the event loop is sent as one
-    // message. The write completes after that, and not synchronously, so that
-    // a producer that never waits still yields to the event loop.
+    // What is written before the next tick is sent as one message, and the
+    // write completes after that. Neither waits for a turn of the event loop:
+    // a thread that has more requests to handle may not get there for a long
+    // time, and the data, and the end of the stream after it, would be held
+    // back until then. A producer that never waits still yields to the event
+    // loop, as a socket would make it: it runs out of credit, and more of it
+    // only comes with a message.
     this.#callback = callback
 
     if (!this.#scheduled) {
       this.#scheduled = true
-      setImmediate(() => {
-        this.#scheduled = false
-        this.#post()
-
-        if (this.#credit > 0) {
-          this.#resume()
-        }
-      })
+      process.nextTick(this.#flush)
     }
   }
 
@@ -123,6 +120,15 @@ class ChunkSender {
   end (): void {
     this.#callback = null
     this.#post()
+  }
+
+  #flush = (): void => {
+    this.#scheduled = false
+    this.#post()
+
+    if (this.#credit > 0) {
+      this.#resume()
+    }
   }
 
   #post (): void {
