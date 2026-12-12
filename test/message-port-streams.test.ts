@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { pipeline, Readable } from 'node:stream'
 import { test } from 'node:test'
 import { setImmediate as immediate, setTimeout as sleep } from 'node:timers/promises'
-import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads'
+import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from 'node:worker_threads'
 
 import {
   MessagePortDuplex,
@@ -26,6 +26,10 @@ function waitForMessage (port: MessagePort, predicate: (message: PortMessage) =>
       }
     })
   })
+}
+
+function tick (): Promise<void> {
+  return new Promise(resolve => process.nextTick(resolve))
 }
 
 // A MessagePort delivers its messages in order, and the streams ignore the
@@ -335,7 +339,9 @@ test('MessagePortWritable completes writes asynchronously and in order', async (
   strictEqual(completed, 3)
 
   // destroy() posts { fin: true } after the data: once it arrives, every
-  // message that carries chunks has been received.
+  // message that carries chunks has been received. The stream may close
+  // before that.
+  const closed = once(writable, 'close')
   writable.destroy()
   await fin
 
@@ -343,6 +349,43 @@ test('MessagePortWritable completes writes asynchronously and in order', async (
   // while it was pending.
   strictEqual(messages.length, 2)
   deepStrictEqual(Buffer.concat(messages.flatMap(message => message.chunks)), Buffer.from('abc'))
+
+  await closed
+  channel.port1.close()
+})
+
+test('MessagePortWritable sends the data and the end before the event loop turns', async () => {
+  const channel = new MessageChannel()
+  const writable = new MessagePortWritable({ port: channel.port2 })
+  const received: PortMessage[] = []
+
+  // An immediate only runs once the event loop has turned.
+  let turned = false
+  const turn = setImmediate(() => { turned = true })
+
+  writable.write('Hello, ')
+  // Next ticks and promise jobs run before the event loop goes on.
+  await tick()
+  writable.end('World!')
+
+  // Nothing is listening on the port: its messages are taken straight from
+  // its queue, which holds them as soon as they are posted.
+  for (let i = 0; i < 100 && !received.some(message => message.fin === true); i++) {
+    await tick()
+
+    for (let entry = receiveMessageOnPort(channel.port1); entry; entry = receiveMessageOnPort(channel.port1)) {
+      received.push(entry.message)
+    }
+  }
+
+  strictEqual(turned, false)
+  clearImmediate(turn)
+
+  deepStrictEqual(
+    Buffer.concat(received.flatMap(message => (message.chunks as Uint8Array[] | undefined) ?? [])),
+    Buffer.from('Hello, World!')
+  )
+  deepStrictEqual(received.at(-1), { fin: true })
 
   await once(writable, 'close')
   channel.port1.close()
@@ -463,12 +506,11 @@ test('MessagePortWritable does not outrun a consumer that is not reading', async
     }
   })
 
-  // Everything the streams do is driven by data and credit messages, by the
-  // setImmediate() of the sender and by process.nextTick(). The pipeline is
-  // therefore stalled once a whole cycle passes without any of them: an
-  // immediate queued after the one of the sender, then a round trip over the
-  // channel, which flushes the messages in flight in both directions. Next
-  // ticks never outlive the callback that queued them.
+  // Everything the streams do is driven by data and credit messages and by
+  // process.nextTick(). The pipeline is therefore stalled once a whole cycle
+  // passes without any of them: a turn of the event loop, then a round trip
+  // over the channel, which flushes the messages in flight in both
+  // directions. Next ticks never outlive the callback that queued them.
   let activity = 0
   const countActivity = (message: PortMessage): void => {
     if (!message.barrier) {
