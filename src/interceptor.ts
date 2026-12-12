@@ -7,6 +7,7 @@ import type { MessagePort } from 'node:worker_threads'
 import { MessageChannel, threadId } from 'node:worker_threads'
 import type { Dispatcher } from 'undici'
 
+import { BodyTransport } from './body-transport.ts'
 import {
   channels,
   getWrappedRequest,
@@ -22,14 +23,7 @@ import {
   type ParsedRequestHead,
   type ParsedResponseHead
 } from './http-head-parser.ts'
-import {
-  MessagePortDuplex,
-  MessagePortReadable,
-  MessagePortWritable,
-  toBufferChunk,
-  packBody,
-  toOwnedBuffer
-} from './message-port-streams.ts'
+import { MessagePortDuplex, packBody, toBufferChunk } from './message-port-streams.ts'
 import {
   Message,
   type CoordinatorConnectMessage,
@@ -111,6 +105,9 @@ interface TargetLoad {
 }
 
 interface PendingRequest {
+  id: string
+  // Carries the streamed bodies of the peer the request was sent to.
+  bodies: BodyTransport
   request: DispatchOptions
   handler: DispatchHandler
   context: Record<PropertyKey, unknown>
@@ -126,6 +123,7 @@ interface PendingRequest {
 interface Peer {
   serverId: string
   port: MessagePort
+  bodies: BodyTransport
   pending: Map<string, PendingRequest>
   tunnels: Set<MessagePortDuplex>
   closed: boolean
@@ -284,7 +282,7 @@ export class Interceptor {
   #coordinatorAvailable: boolean
   #referenced = true
   #pendingDispatches = 0
-  #peerPorts = new Set<MessagePort>()
+  #peerPorts = new Map<MessagePort, BodyTransport>()
 
   constructor (options: InterceptorOptions) {
     this.#options = options
@@ -387,8 +385,9 @@ export class Interceptor {
     const active = this.#referenced || this.#pendingDispatches > 0 || this.#operations.size > 0 ||
       this.#activeTcpRequests.size > 0 || this.#closePromise !== null
     this.#port[active ? 'ref' : 'unref']()
-    for (const port of this.#peerPorts) {
-      port[this.#referenced ? 'ref' : 'unref']()
+    for (const [port, bodies] of this.#peerPorts) {
+      // The signals of a body in transit arrive on the port, which must not let the thread exit meanwhile.
+      port[this.#referenced || bodies.active > 0 ? 'ref' : 'unref']()
     }
   }
 
@@ -411,8 +410,17 @@ export class Interceptor {
       this.#port.close()
 
       for (const peer of this.#peers.values()) {
-        peer.port.postMessage({ type: Message.PEER_DISCONNECT })
-        peer.port.close()
+        const disconnect = (): void => {
+          peer.port.postMessage({ type: Message.PEER_DISCONNECT })
+          peer.port.close()
+        }
+
+        // The bodies in transit need the port for their signals, so it outlives them.
+        if (peer.bodies.active === 0) {
+          disconnect()
+        } else {
+          peer.bodies.idle().then(disconnect)
+        }
       }
     })
     return this.#closePromise
@@ -782,6 +790,8 @@ export class Interceptor {
       const { promise: responsePromise, resolve, reject } = Promise.withResolvers<void>()
 
       const pending: PendingRequest = {
+        id,
+        bodies: peer.bodies,
         request,
         handler,
         context,
@@ -829,13 +839,11 @@ export class Interceptor {
         method: request.method,
         headers: request.headers as Record<string, string | string[] | number | undefined>
       }
-      const transferList: (MessagePort | ArrayBuffer)[] = []
+      const transferList: ArrayBuffer[] = []
 
       if (request.body) {
         if (isStreamBody(request.body)) {
-          const transferable = MessagePortWritable.asTransferable(request.body)
-          message.bodyPort = transferable.port
-          transferList.push(...transferable.transferList)
+          message.bodyRing = peer.bodies.send(id, request.body)
         } else if (request.body instanceof Uint8Array) {
           message.body = packBody([request.body], transferList)
         } else {
@@ -1450,6 +1458,7 @@ export class Interceptor {
     const peer: Peer = {
       serverId,
       port: channel.port1,
+      bodies: new BodyTransport(channel.port1, () => this.#updateRef()),
       pending: new Map(),
       tunnels: new Set(),
       closed: false,
@@ -1460,7 +1469,7 @@ export class Interceptor {
     this.#peers.set(key, peer)
     // Track ports only on peer connection and close, not on individual requests.
     // Retired peers can outlive their routing entry while existing requests finish.
-    this.#peerPorts.add(channel.port1)
+    this.#peerPorts.set(channel.port1, peer.bodies)
 
     channel.port1.on('message', value => this.#onPeerMessage(peer, value))
     channel.port1.on('close', () => {
@@ -1485,6 +1494,7 @@ export class Interceptor {
       }
 
       peer.tunnels.clear()
+      peer.bodies.destroy(new Error('message port closed'))
     })
     channel.port1.start()
     this.#updateRef()
@@ -1515,6 +1525,10 @@ export class Interceptor {
   #onPeerMessage (peer: Peer, value: unknown): void {
     const message = value as { type?: string; id?: string }
 
+    if (peer.bodies.handle(message)) {
+      return
+    }
+
     if (message.type === Message.PEER_DRAIN) {
       peer.draining = true
       peer.port.postMessage({ type: Message.PEER_DRAIN_ACK, lastDispatchIndex: peer.lastDispatchIndex })
@@ -1528,10 +1542,12 @@ export class Interceptor {
     const pending = peer.pending.get(message.id)
     if (!pending) {
       // A response that arrives after its request timed out has no consumer:
-      // close its body port so the sending side can release buffered data.
+      // give up its body so the sending side stops writing it.
       if (message.type === Message.RESPONSE) {
-        const { bodyPort } = value as ResponseMessage
-        bodyPort?.close()
+        const { bodyRing } = value as ResponseMessage
+        if (bodyRing !== undefined) {
+          peer.bodies.discard(message.id, bodyRing)
+        }
       }
       return
     }
@@ -1567,7 +1583,7 @@ export class Interceptor {
 
     try {
       if (pending.controller.aborted) {
-        response.bodyPort?.close()
+        this.#discardBody(pending, response)
         pending.handler.onResponseError?.(pending.controller, pending.controller.reason as Error)
         pending.resolve()
         return
@@ -1581,26 +1597,26 @@ export class Interceptor {
       )
 
       if (pending.controller.aborted) {
-        response.bodyPort?.close()
+        this.#discardBody(pending, response)
         pending.handler.onResponseError?.(pending.controller, pending.controller.reason as Error)
         pending.resolve()
         return
       }
     } catch (error) {
-      response.bodyPort?.close()
+      this.#discardBody(pending, response)
       this.#publishRequestError(pending.request, pending.context, error as Error)
       pending.handler.onResponseError?.(pending.controller, error as Error)
       pending.resolve()
       return
     }
 
-    if (response.bodyPort) {
-      const body = new MessagePortReadable({ port: response.bodyPort })
+    if (response.bodyRing !== undefined) {
+      const body = pending.bodies.receive(pending.id, response.bodyRing)
       pending.pauseResponse = () => body.pause()
       pending.resumeResponse = () => body.resume()
       pending.abortResponse = reason => {
-        // Tear down the body stream: this notifies the sending side and
-        // closes the port, so buffered data can be released.
+        // Tear down the body stream: this notifies the sending side, which
+        // stops writing and can reuse the ring.
         body.destroy(reason)
 
         // The request is over, and no longer in flight. The body reports the error to the
@@ -1608,11 +1624,11 @@ export class Interceptor {
         pending.resolve()
       }
 
-      body.on('data', chunk => {
+      body.on('data', (chunk: Buffer) => {
         try {
-          pending.handler.onResponseData?.(pending.controller as any, toOwnedBuffer(chunk))
+          pending.handler.onResponseData?.(pending.controller as any, chunk)
         } catch (error) {
-          response.bodyPort?.close()
+          body.destroy()
           this.#publishRequestError(pending.request, pending.context, error as Error)
           pending.handler.onResponseError?.(pending.controller, error as Error)
           pending.resolve()
@@ -1627,7 +1643,6 @@ export class Interceptor {
         try {
           pending.handler.onResponseEnd?.(pending.controller as any, {})
         } catch (error) {
-          response.bodyPort?.close()
           this.#publishRequestError(pending.request, pending.context, error as Error)
           pending.handler.onResponseError?.(pending.controller, error as Error)
           pending.resolve()
@@ -1664,6 +1679,13 @@ export class Interceptor {
     }
 
     this.#finishResponse(pending, response)
+  }
+
+  // Gives up the streamed body of a response nobody is going to read, so the sending side stops writing it.
+  #discardBody (pending: PendingRequest, response: ResponseMessage): void {
+    if (response.bodyRing !== undefined) {
+      pending.bodies.discard(pending.id, response.bodyRing)
+    }
   }
 
   #finishResponse (pending: PendingRequest, response: ResponseMessage): void {

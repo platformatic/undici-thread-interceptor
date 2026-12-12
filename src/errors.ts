@@ -27,3 +27,13 @@ export class TargetChangedError extends Error {
     this.code = 'UND_TI_TARGET_CHANGED'
   }
 }
+
+export class BodyAbortedError extends Error {
+  code: string
+
+  constructor (message = 'The other side stopped sending or reading the body.') {
+    super(message)
+    this.name = 'BodyAbortedError'
+    this.code = 'UND_TI_BODY_ABORTED'
+  }
+}

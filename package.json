@@ -66,6 +66,7 @@
     "prettier": "^3.9.4",
     "prettier-plugin-space-before-function-paren": "^0.1.0",
     "typescript": "^5.9.0",
+    "undici-thread-interceptor-v1": "npm:undici-thread-interceptor@^1.3.1",
     "ws": "^8.21.1"
   },
   "engines": {

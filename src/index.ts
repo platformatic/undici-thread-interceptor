@@ -1,5 +1,5 @@
 export { Coordinator, createCoordinator, type CoordinatorOptions } from './coordinator.ts'
-export { ConnectTimeoutError, NoAvailableTargetError, TargetChangedError } from './errors.ts'
+export { BodyAbortedError, ConnectTimeoutError, NoAvailableTargetError, TargetChangedError } from './errors.ts'
 export {
   createInterceptor,
   Interceptor,
