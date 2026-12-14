@@ -63,6 +63,22 @@ interface QueuedRequest {
   waitForDrain: boolean
 }
 
+// Whether the body of a response is known to be small enough to travel in the
+// message of the response itself, without a port of its own.
+function isSmallBody (res: any, headers: Record<string, unknown>, stream: Readable): boolean {
+  const contentLength = headers['content-length']
+
+  if (contentLength !== undefined) {
+    const length = Number(contentLength)
+    return length >= 0 && length < MAX_BODY
+  }
+
+  // Without a content-length the size is still known when the handler has
+  // already ended the response, which is what a plain res.end(body) does: the
+  // whole body is then buffered in the stream.
+  return res.raw?.res?.writableEnded === true && stream.readableLength < MAX_BODY
+}
+
 export class Server {
   readonly serverId: string
   readonly ready: Promise<void>
@@ -771,14 +787,13 @@ export class Server {
       statusMessage: res.statusMessage,
       headers
     }
-    const contentLength = headers['content-length']
-    const length = contentLength === undefined ? undefined : Number(contentLength)
+    const stream: Readable = res.stream()
     const transferList: (MessagePort | ArrayBuffer)[] = []
 
-    if (length !== undefined && length >= 0 && length < MAX_BODY) {
-      message.body = packBody(await this.#collectBody(res.stream()), transferList)
+    if (isSmallBody(res, headers, stream)) {
+      message.body = packBody(await this.#collectBody(stream), transferList)
     } else {
-      const transferable = MessagePortWritable.asTransferable(res.stream())
+      const transferable = MessagePortWritable.asTransferable(stream)
       message.bodyPort = transferable.port
       transferList.push(...transferable.transferList)
     }

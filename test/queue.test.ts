@@ -2,10 +2,11 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert'
 import { once } from 'node:events'
 import { performance } from 'node:perf_hooks'
 import { test } from 'node:test'
-import { threadId, type MessagePort, Worker } from 'node:worker_threads'
+import { MessageChannel, receiveMessageOnPort, threadId, type MessagePort, Worker } from 'node:worker_threads'
 import { Agent, request } from 'undici'
 
-import { createInterceptor } from '../src/index.ts'
+import { createCoordinator, createInterceptor, createServer } from '../src/index.ts'
+import { MAX_BODY, Message, type RequestMessage, type ResponseMessage } from '../src/protocol.ts'
 import { createRequestQueue } from '../src/request-queue.ts'
 import { normalizeOrigin, sanitizeHeaders, sendThreadMessage } from '../src/utils.ts'
 import { createMesh, waitForMeshServers, workerURL } from './helper.ts'
@@ -76,6 +77,112 @@ test('yields the worker event loop under high request load', async t => {
     intervalCount > beforeIntervalCount,
     `Worker event loop executed ${intervalCount - beforeIntervalCount} intervals during heavy load`
   )
+})
+
+function takeMessages<T> (port: MessagePort): T[] {
+  const messages: T[] = []
+
+  for (let entry = receiveMessageOnPort(port); entry; entry = receiveMessageOnPort(port)) {
+    messages.push(entry.message)
+  }
+
+  return messages
+}
+
+test('sends a whole response before the next queued request is handled', async t => {
+  const meshId = `v2-queue-whole-response-${threadId}`
+  const coordinator = createCoordinator({ meshId })
+  t.after(() => coordinator.destroy())
+
+  // Too large to be sent in the message of the response itself.
+  const large = Buffer.alloc(MAX_BODY, 'a')
+  let onNext = (): void => {}
+
+  const server = createServer({
+    meshId,
+    serverId: 'server-1',
+    domain: 'queue.local',
+    server (req: any, res: any) {
+      switch (req.url) {
+        case '/next':
+          onNext()
+          res.end()
+          break
+        case '/steps':
+          res.write('Hello, ')
+          queueMicrotask(() => res.end('World!'))
+          break
+        case '/large':
+          res.end(large)
+          break
+        default:
+          res.end('Hello, World!')
+      }
+    }
+  })
+  t.after(() => server.close())
+  await server.ready
+
+  function requestMessage (id: string, path: string): RequestMessage {
+    return {
+      type: Message.REQUEST,
+      id,
+      dispatchIndex: 0,
+      meshId,
+      interceptorId: 'interceptor',
+      origin: 'http:queue.local',
+      path,
+      method: 'GET',
+      headers: {}
+    }
+  }
+
+  for (const [path, expected, inline] of [
+    ['/end', Buffer.from('Hello, World!'), true],
+    ['/steps', Buffer.from('Hello, World!'), false],
+    ['/large', large, false]
+  ] as const) {
+    const peer = new MessageChannel()
+    server.addPeer(peer.port1, `interceptor${path}`)
+
+    // The handler of the next request stands for a thread that is busy: it
+    // takes what was posted until then straight from the queues of the ports,
+    // which hold a message as soon as it is posted.
+    const { promise, resolve } = Promise.withResolvers<{
+      responses: ResponseMessage[]
+      body: Array<{ chunks?: Uint8Array[]; fin?: boolean }>
+    }>()
+    onNext = () => {
+      const responses = takeMessages<ResponseMessage>(peer.port2)
+      const bodyPort = responses[0]?.bodyPort
+      resolve({ responses, body: bodyPort ? takeMessages(bodyPort) : [] })
+    }
+
+    // Both requests are in the queue of the port by the time the first one is
+    // handled, so the server goes from one to the other without a turn of the
+    // event loop in between.
+    peer.port2.postMessage(requestMessage('first', path))
+    peer.port2.postMessage(requestMessage('next', '/next'))
+
+    const { responses, body } = await promise
+    const [response] = responses
+
+    strictEqual(responses.length, 1, path)
+    strictEqual(response.id, 'first', path)
+    strictEqual(response.headers?.['content-length'], undefined, path)
+
+    if (inline) {
+      strictEqual(response.bodyPort, undefined, path)
+      deepStrictEqual(Buffer.from(response.body as Uint8Array), expected, path)
+    } else {
+      strictEqual(response.body, undefined, path)
+      deepStrictEqual(Buffer.concat(body.flatMap(message => message.chunks ?? [])), expected, path)
+      deepStrictEqual(body.at(-1), { fin: true }, path)
+    }
+
+    response.bodyPort?.close()
+    peer.port2.close()
+  }
 })
 
 test('reports queue size while draining and covers utility edge branches', async () => {
