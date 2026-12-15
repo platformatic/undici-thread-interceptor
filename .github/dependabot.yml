@@ -9,3 +9,6 @@ updates:
   - dependency-name: standard
     versions:
     - 16.0.3
+  - dependency-name: typescript
+    versions:
+    - ">=7"
