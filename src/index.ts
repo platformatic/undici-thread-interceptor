@@ -1,6 +1,13 @@
 export { Coordinator, createCoordinator, type CoordinatorOptions } from './coordinator.ts'
 export { ConnectTimeoutError, NoAvailableTargetError, TargetChangedError } from './errors.ts'
-export { createInterceptor, Interceptor, type InterceptorFunction, type InterceptorOptions } from './interceptor.ts'
+export {
+  createInterceptor,
+  Interceptor,
+  type InterceptorFunction,
+  type InterceptorOptions,
+  type SelectableTarget,
+  type SelectTargetHook
+} from './interceptor.ts'
 export type {
   Mesh,
   MeshInterceptor,

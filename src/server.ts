@@ -5,7 +5,7 @@ import { MessageChannel, threadId } from 'node:worker_threads'
 
 import { channels } from './diagnostics.ts'
 import { buildFakeRequest, FakeSocket, type FakeIncomingMessage } from './fake-socket.ts'
-import { MessagePortDuplex, MessagePortReadable, MessagePortWritable } from './message-port-streams.ts'
+import { MessagePortDuplex, MessagePortReadable, MessagePortWritable, packBody } from './message-port-streams.ts'
 import {
   MAX_BODY,
   Message,
@@ -63,6 +63,22 @@ interface QueuedRequest {
   waitForDrain: boolean
 }
 
+// Whether the body of a response is known to be small enough to travel in the
+// message of the response itself, without a port of its own.
+function isSmallBody (res: any, headers: Record<string, unknown>, stream: Readable): boolean {
+  const contentLength = headers['content-length']
+
+  if (contentLength !== undefined) {
+    const length = Number(contentLength)
+    return length >= 0 && length < MAX_BODY
+  }
+
+  // Without a content-length the size is still known when the handler has
+  // already ended the response, which is what a plain res.end(body) does: the
+  // whole body is then buffered in the stream.
+  return res.raw?.res?.writableEnded === true && stream.readableLength < MAX_BODY
+}
+
 export class Server {
   readonly serverId: string
   readonly ready: Promise<void>
@@ -89,6 +105,7 @@ export class Server {
   #boundWorkerMessageListener: (value: unknown) => void
   #operations: Map<string, { resolve: () => void; reject: (error: Error) => void }>
   #controlPortClosed: boolean
+  #referenced = true
 
   constructor (options: ServerOptions) {
     if (options.domain.includes('://') || /^[a-z][a-z0-9+.-]*:/i.test(options.domain)) {
@@ -112,7 +129,7 @@ export class Server {
     this.#peerDrainResolvers = new Map()
     this.#peerDrainBoundaries = new Map()
     this.#pendingUpgrades = []
-    this.#queue = createRequestQueue(this.serverId, this.#processQueuedRequest.bind(this))
+    this.#queue = createRequestQueue(this.serverId, this.#processQueuedRequest.bind(this), () => this.#updateRef())
     this.#activeRequests = new Set()
     this.#activeSockets = new Set()
     this.#onSocketsEmpty = null
@@ -167,6 +184,27 @@ export class Server {
     this.ready.catch(error => runHooks(this.#hooks.onError, null, null, error as Error))
   }
 
+  ref (): this {
+    this.#referenced = true
+    this.#updateRef()
+    return this
+  }
+
+  unref (): this {
+    this.#referenced = false
+    this.#updateRef()
+    return this
+  }
+
+  #updateRef (): void {
+    // Queued requests and coordinator operations must finish even on an unreferenced server.
+    const active = this.#referenced || this.#operations.size > 0 || this.#queue.size() > 0 || this.#closePromise !== null
+    this.#port[active ? 'ref' : 'unref']()
+    for (const port of this.#peers.keys()) {
+      port[this.#referenced ? 'ref' : 'unref']()
+    }
+  }
+
   pause (): Promise<void> {
     if (this.#closed || this.#state === 'paused') {
       return Promise.resolve()
@@ -198,9 +236,7 @@ export class Server {
       serverId: this.serverId
     })
 
-    const convergence = this.#controlPortClosed || process.listenerCount('workerMessage') <= 1
-      ? Promise.resolve()
-      : operation.promise
+    const convergence = this.#controlPortClosed ? Promise.resolve() : operation.promise
     this.#closePromise = convergence.then(() => {
       this.#closed = true
       this.#draining = true
@@ -267,6 +303,7 @@ export class Server {
       }
     })
     port.start()
+    this.#updateRef()
 
     if (channels.peerConnect.hasSubscribers) {
       channels.peerConnect.publish(diagnostics)
@@ -294,7 +331,11 @@ export class Server {
     const operationId = createId()
     const { promise, resolve, reject } = Promise.withResolvers<void>()
     this.#operations.set(operationId, { resolve, reject })
-    promise.finally(() => this.#operations.delete(operationId)).catch(() => {})
+    this.#updateRef()
+    promise.finally(() => {
+      this.#operations.delete(operationId)
+      this.#updateRef()
+    }).catch(() => {})
     return { operationId, promise }
   }
 
@@ -453,6 +494,7 @@ export class Server {
       rejected: this.#closed,
       waitForDrain: this.#closed
     })
+    this.#updateRef()
   }
 
   async #drainPeers (): Promise<void> {
@@ -670,7 +712,10 @@ export class Server {
       url: message.path,
       headers,
       query: message.query,
-      body: !Buffer.isBuffer(body) && body instanceof Uint8Array ? Buffer.from(body) : body,
+      // The body was cloned or transferred for this thread: wrap it, do not copy it
+      body: !Buffer.isBuffer(body) && body instanceof Uint8Array
+        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+        : body,
       payloadAsStream: true
     }
 
@@ -742,14 +787,13 @@ export class Server {
       statusMessage: res.statusMessage,
       headers
     }
-    const contentLength = headers['content-length']
-    const length = contentLength === undefined ? undefined : Number(contentLength)
-    const transferList: MessagePort[] = []
+    const stream: Readable = res.stream()
+    const transferList: (MessagePort | ArrayBuffer)[] = []
 
-    if (length !== undefined && length >= 0 && length < MAX_BODY) {
-      message.body = await this.#collectBody(res.stream())
+    if (isSmallBody(res, headers, stream)) {
+      message.body = packBody(await this.#collectBody(stream), transferList)
     } else {
-      const transferable = MessagePortWritable.asTransferable(res.stream())
+      const transferable = MessagePortWritable.asTransferable(stream)
       message.bodyPort = transferable.port
       transferList.push(...transferable.transferList)
     }
@@ -757,14 +801,14 @@ export class Server {
     port.postMessage(message, transferList)
   }
 
-  async #collectBody (stream: Readable): Promise<Buffer> {
+  async #collectBody (stream: Readable): Promise<Buffer[]> {
     const chunks: Buffer[] = []
 
     for await (const chunk of stream) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
     }
 
-    return Buffer.concat(chunks)
+    return chunks
   }
 }
 

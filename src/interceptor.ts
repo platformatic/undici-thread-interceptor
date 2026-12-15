@@ -22,7 +22,14 @@ import {
   type ParsedRequestHead,
   type ParsedResponseHead
 } from './http-head-parser.ts'
-import { MessagePortDuplex, MessagePortReadable, MessagePortWritable, toBufferChunk } from './message-port-streams.ts'
+import {
+  MessagePortDuplex,
+  MessagePortReadable,
+  MessagePortWritable,
+  toBufferChunk,
+  packBody,
+  toOwnedBuffer
+} from './message-port-streams.ts'
 import {
   Message,
   type CoordinatorConnectMessage,
@@ -39,6 +46,7 @@ import {
   createId,
   executeWithTimeout,
   kTimeout,
+  normalizeHook,
   normalizeHooks,
   normalizeOrigin,
   runHooks,
@@ -46,6 +54,18 @@ import {
   sendThreadMessage,
   type Hooks
 } from './utils.ts'
+
+// A server which can receive a request, as seen by the selectTarget hook
+export type SelectableTarget = MeshServer & {
+  // Requests sent by this interceptor to the server whose response has not ended yet
+  readonly inflight: number
+}
+
+export type SelectTargetHook = (
+  req: any,
+  targets: SelectableTarget[],
+  ctx: Record<PropertyKey, unknown>
+) => SelectableTarget | null | undefined | void
 
 export interface InterceptorOptions {
   meshId: string
@@ -57,6 +77,7 @@ export interface InterceptorOptions {
   metadata?: unknown
   onRequest?: Hooks<(req: any, ctx: Record<PropertyKey, unknown>) => void>
   allowTarget?: Hooks<(req: any, target: MeshServer, ctx: Record<PropertyKey, unknown>) => boolean | void>
+  selectTarget?: SelectTargetHook
   onResponse?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>) => void>
   onResponseEnd?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>) => void>
   onError?: Hooks<(req: any, res: any, ctx: Record<PropertyKey, unknown>, error: Error) => void>
@@ -74,6 +95,8 @@ export interface InterceptorFunction extends Dispatcher.DispatcherComposeInterce
   interceptorId: string
   ready: Promise<void>
   close: () => Promise<void>
+  ref: () => InterceptorFunction
+  unref: () => InterceptorFunction
   updateMetadata: (metadata: unknown) => Promise<void>
   getMesh: () => Mesh | null
   createUpgradeAgent: () => HttpAgent
@@ -82,6 +105,10 @@ export interface InterceptorFunction extends Dispatcher.DispatcherComposeInterce
 type Dispatch = Dispatcher.Dispatch
 type DispatchOptions = Dispatcher.DispatchOptions
 type DispatchHandler = Dispatcher.DispatchHandler
+
+interface TargetLoad {
+  inflight: number
+}
 
 interface PendingRequest {
   request: DispatchOptions
@@ -126,17 +153,20 @@ class HookHandler {
   #request: DispatchOptions
   #context: Record<PropertyKey, unknown>
   #statusCode: number | undefined
+  #onComplete?: () => void
 
   constructor (
     handler: DispatchHandler,
     hooks: InterceptorHooks,
     request: DispatchOptions,
-    context: Record<PropertyKey, unknown>
+    context: Record<PropertyKey, unknown>,
+    onComplete?: () => void
   ) {
     this.#handler = handler
     this.#hooks = hooks
     this.#request = request
     this.#context = context
+    this.#onComplete = onComplete
   }
 
   onRequestStart (controller: any, context: any): void {
@@ -155,19 +185,47 @@ class HookHandler {
   }
 
   onResponseEnd (controller: any, trailers: any): void {
-    runHooks(this.#hooks.onResponseEnd, this.#request, { statusCode: this.#statusCode }, this.#context)
-    this.#handler.onResponseEnd?.(controller, trailers)
+    try {
+      runHooks(this.#hooks.onResponseEnd, this.#request, { statusCode: this.#statusCode }, this.#context)
+      this.#handler.onResponseEnd?.(controller, trailers)
+    } finally {
+      this.#onComplete?.()
+    }
   }
 
   onResponseError (controller: any, error: Error): void {
-    runHooks(this.#hooks.onError, this.#request, null, this.#context, error)
-    this.#handler.onResponseError?.(controller, error)
+    try {
+      runHooks(this.#hooks.onError, this.#request, null, this.#context, error)
+      this.#handler.onResponseError?.(controller, error)
+    } finally {
+      this.#onComplete?.()
+    }
   }
 
   onRequestUpgrade (controller: any, statusCode: number, headers: any, socket: any): void {
-    runHooks(this.#hooks.onResponse, this.#request, { statusCode, headers }, this.#context)
-    this.#handler.onRequestUpgrade?.(controller, statusCode, headers, socket)
+    try {
+      runHooks(this.#hooks.onResponse, this.#request, { statusCode, headers }, this.#context)
+      this.#handler.onRequestUpgrade?.(controller, statusCode, headers, socket)
+    } finally {
+      this.#onComplete?.()
+    }
   }
+}
+
+function toRawHeaders (headers: ResponseMessage['headers']): Buffer[] {
+  const rawHeaders: Buffer[] = []
+
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (value === undefined) {
+      continue
+    }
+
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      rawHeaders.push(Buffer.from(name), Buffer.from(String(entry)))
+    }
+  }
+
+  return rawHeaders
 }
 
 function respondInBand (port: MessagePort, statusCode: number, statusMessage: string): void {
@@ -176,6 +234,15 @@ function respondInBand (port: MessagePort, statusCode: number, statusMessage: st
   })
   port.postMessage({ fin: true })
   setImmediate(() => port.close())
+}
+
+function noop (): void {}
+
+function createTarget (server: MeshServer, load: TargetLoad): SelectableTarget {
+  return Object.defineProperty({ ...server }, 'inflight', {
+    enumerable: true,
+    get: () => load.inflight
+  }) as SelectableTarget
 }
 
 function isStreamBody (body: unknown): body is Readable {
@@ -195,17 +262,29 @@ export class Interceptor {
 
   #options: InterceptorOptions
   #hooks: InterceptorHooks
+  #selectTarget?: SelectTargetHook
   #domain?: string
   #connectTimeout: number
   #port: MessagePort
   #mesh: Mesh | null
   #cursors: Map<string, number>
+  // The in-flight requests of each server, by server id. Requests hold their entry, so one can be dropped at any time.
+  #loads = new Map<string, TargetLoad>()
+  // What the selectTarget hook receives. The map is rebuilt for each mesh snapshot, the lists for each request.
+  #targets = new Map<string, SelectableTarget>()
+  #candidateServers: MeshServer[] = []
+  #candidateTargets: SelectableTarget[] = []
   #peers: Map<string, Peer>
   #requestId: () => string
   #closed: boolean
   #operations: Map<string, { resolve: () => void; reject: (error: Error) => void }>
   #closePromise: Promise<void> | null
   #controlPortClosed: boolean
+  #activeTcpRequests: Map<string, Set<Promise<void>>>
+  #coordinatorAvailable: boolean
+  #referenced = true
+  #pendingDispatches = 0
+  #peerPorts = new Set<MessagePort>()
 
   constructor (options: InterceptorOptions) {
     this.#options = options
@@ -216,6 +295,7 @@ export class Interceptor {
       onResponseEnd: normalizeHooks(options.onResponseEnd),
       onError: normalizeHooks(options.onError)
     }
+    this.#selectTarget = normalizeHook(options.selectTarget)
     this.interceptorId = options.interceptorId ?? createId()
     this.#domain = options.domain?.toLowerCase()
     this.#connectTimeout = options.connectTimeout ?? 5000
@@ -227,6 +307,7 @@ export class Interceptor {
     this.#operations = new Map()
     this.#closePromise = null
     this.#controlPortClosed = false
+    this.#activeTcpRequests = new Map()
 
     const channel = new MessageChannel()
     this.#port = channel.port1
@@ -258,10 +339,8 @@ export class Interceptor {
     const operation = this.#createOperation()
     connectMessage.operationId = operation.operationId
     const transport = sendThreadMessage(coordinatorThreadId, connectMessage, [channel.port2], bootstrapTimeout)
-    this.ready =
-      coordinatorThreadId === threadId && process.listenerCount('workerMessage') === 0
-        ? transport
-        : transport.then(() => operation.promise)
+    this.#coordinatorAvailable = coordinatorThreadId !== threadId || process.listenerCount('workerMessage') > 0
+    this.ready = this.#coordinatorAvailable ? transport.then(() => operation.promise) : transport
     this.ready.catch(error => runHooks(this.#hooks.onError, null, null, {}, error as Error))
   }
 
@@ -273,6 +352,14 @@ export class Interceptor {
     fn.interceptorId = this.interceptorId
     fn.ready = this.ready
     fn.close = this.close.bind(this)
+    fn.ref = () => {
+      this.ref()
+      return fn
+    }
+    fn.unref = () => {
+      this.unref()
+      return fn
+    }
     fn.updateMetadata = this.updateMetadata.bind(this)
     fn.getMesh = this.getMesh.bind(this)
     fn.createUpgradeAgent = this.createUpgradeAgent.bind(this)
@@ -281,6 +368,28 @@ export class Interceptor {
 
   getMesh (): Mesh | null {
     return this.#mesh
+  }
+
+  ref (): this {
+    this.#referenced = true
+    this.#updateRef()
+    return this
+  }
+
+  unref (): this {
+    this.#referenced = false
+    this.#updateRef()
+    return this
+  }
+
+  #updateRef (): void {
+    // The control port owns the reference for pending work, including TCP mesh convergence.
+    const active = this.#referenced || this.#pendingDispatches > 0 || this.#operations.size > 0 ||
+      this.#activeTcpRequests.size > 0 || this.#closePromise !== null
+    this.#port[active ? 'ref' : 'unref']()
+    for (const port of this.#peerPorts) {
+      port[this.#referenced ? 'ref' : 'unref']()
+    }
   }
 
   close (): Promise<void> {
@@ -297,9 +406,7 @@ export class Interceptor {
       interceptorId: this.interceptorId
     })
 
-    const convergence = this.#controlPortClosed || process.listenerCount('workerMessage') === 0
-      ? Promise.resolve()
-      : operation.promise
+    const convergence = this.#controlPortClosed || !this.#coordinatorAvailable ? Promise.resolve() : operation.promise
     this.#closePromise = convergence.then(() => {
       this.#port.close()
 
@@ -338,7 +445,7 @@ export class Interceptor {
 
     const meshOrigin = this.#mesh?.origins[key]
     if (!meshOrigin) {
-      return dispatch(opts, handler)
+      throw new NoAvailableTargetError(key)
     }
 
     if (opts.method === 'CONNECT') {
@@ -372,14 +479,14 @@ export class Interceptor {
           })
           return true
         }
-        return dispatch(
-          { ...request, origin: replacement.address } as DispatchOptions,
-          new HookHandler(handler, this.#hooks, request, context)
-        )
+        return this.#dispatchViaTcp(dispatch, replacement, request, context, handler)
       }
-      return dispatch(
-        { ...request, origin: (current as Extract<MeshServer, { mode: 'tcp' }>).address } as DispatchOptions,
-        new HookHandler(handler, this.#hooks, request, context)
+      return this.#dispatchViaTcp(
+        dispatch,
+        current as Extract<MeshServer, { mode: 'tcp' }>,
+        request,
+        context,
+        handler
       )
     }
 
@@ -430,14 +537,96 @@ export class Interceptor {
     }
 
     /* c8 ignore next 3 - hard to test */
+    let tcpDrain: Promise<void> | undefined
     if (!this.#mesh || message.mesh.version > this.#mesh.version) {
+      tcpDrain = this.#captureTcpDrain(this.#mesh, message.mesh)
       this.#retireStalePeers(this.#mesh, message.mesh)
       this.#mesh = message.mesh
       this.#cursors.clear()
+      this.#targets.clear()
+      for (const serverId of this.#loads.keys()) {
+        if (!message.mesh.servers[serverId]) {
+          this.#loads.delete(serverId)
+        }
+      }
     }
 
     if (message.operationId) {
-      this.#port.postMessage({ type: Message.MESH_ACK, operationId: message.operationId })
+      const operationId = message.operationId
+      const acknowledge = tcpDrain ?? Promise.resolve()
+      acknowledge
+        .then(() => {
+          if (!this.#controlPortClosed) {
+            this.#port.postMessage({ type: Message.MESH_ACK, operationId })
+          }
+        })
+        .catch(error => runHooks(this.#hooks.onError, null, null, {}, error as Error))
+    }
+  }
+
+  #captureTcpDrain (previous: Mesh | null, next: Mesh): Promise<void> | undefined {
+    if (!previous) {
+      return
+    }
+
+    const requests: Promise<void>[] = []
+    for (const server of Object.values(previous.servers)) {
+      if (server.mode !== 'tcp') {
+        continue
+      }
+
+      const replacement = next.servers[server.serverId]
+      if (replacement?.mode === 'tcp' && replacement.address === server.address) {
+        continue
+      }
+
+      requests.push(...(this.#activeTcpRequests.get(server.serverId) ?? []))
+    }
+
+    return requests.length > 0 ? Promise.all(requests).then(() => {}) : undefined
+  }
+
+  #dispatchViaTcp (
+    dispatch: Dispatch,
+    server: Extract<MeshServer, { mode: 'tcp' }>,
+    request: DispatchOptions,
+    context: Record<PropertyKey, unknown>,
+    handler: DispatchHandler
+  ): boolean {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    let requests = this.#activeTcpRequests.get(server.serverId)
+    if (!requests) {
+      requests = new Set()
+      this.#activeTcpRequests.set(server.serverId, requests)
+    }
+
+    requests.add(promise)
+    this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
+    let completed = false
+    const complete = (): void => {
+      if (completed) {
+        return
+      }
+
+      completed = true
+      untrack()
+      requests.delete(promise)
+      if (requests.size === 0) {
+        this.#activeTcpRequests.delete(server.serverId)
+      }
+      this.#updateRef()
+      resolve()
+    }
+
+    try {
+      return dispatch(
+        { ...request, origin: server.address } as DispatchOptions,
+        new HookHandler(handler, this.#hooks, request, context, complete)
+      )
+    } catch (error) {
+      complete()
+      throw error
     }
   }
 
@@ -445,7 +634,11 @@ export class Interceptor {
     const operationId = createId()
     const { promise, resolve, reject } = Promise.withResolvers<void>()
     this.#operations.set(operationId, { resolve, reject })
-    promise.finally(() => this.#operations.delete(operationId)).catch(() => {})
+    this.#updateRef()
+    promise.finally(() => {
+      this.#operations.delete(operationId)
+      this.#updateRef()
+    }).catch(() => {})
     return { operationId, promise }
   }
 
@@ -479,22 +672,87 @@ export class Interceptor {
     needsUpgrade = false
   ): MeshServer | null {
     const cursor = this.#cursors.get(origin) ?? Math.floor(Math.random() * serverIds.length)
+    const selectTarget = this.#selectTarget
+    const servers = this.#candidateServers
+    const targets = this.#candidateTargets
+    servers.length = 0
+    targets.length = 0
 
     for (let i = 0; i < serverIds.length; i++) {
       const index = (cursor + i) % serverIds.length
       const server = this.#mesh?.servers[serverIds[index]]
 
       if (
-        server?.state === 'available' &&
-        (!needsUpgrade || server.capabilities?.upgrade !== false) &&
-        this.#isTargetAllowed(request, server, context)
+        server?.state !== 'available' ||
+        (needsUpgrade && server.capabilities?.upgrade === false) ||
+        !this.#isTargetAllowed(request, server, context)
       ) {
+        continue
+      }
+
+      // The cursor always moves past the round-robin choice, whatever the hook then selects
+      if (servers.length === 0) {
         this.#cursors.set(origin, (index + 1) % serverIds.length)
+      }
+
+      if (!selectTarget) {
         return server
       }
+
+      servers.push(server)
+      targets.push(this.#getTarget(server))
     }
 
-    return null
+    if (servers.length === 0) {
+      return null
+    }
+
+    // Anything which is not one of the candidates selects the first one, which is the round-robin choice
+    const selected = targets.indexOf(selectTarget!(request, targets, context) as SelectableTarget)
+    return servers[selected === -1 ? 0 : selected]
+  }
+
+  #getTarget (server: MeshServer): SelectableTarget {
+    let target = this.#targets.get(server.serverId)
+
+    if (!target) {
+      target = createTarget(server, this.#getLoad(server.serverId))
+      this.#targets.set(server.serverId, target)
+    }
+
+    return target
+  }
+
+  #getLoad (serverId: string): TargetLoad {
+    let load = this.#loads.get(serverId)
+
+    if (!load) {
+      load = { inflight: 0 }
+      this.#loads.set(serverId, load)
+    }
+
+    return load
+  }
+
+  // Counts a request as in flight for a server. The returned function, which can be called
+  // more than once, must be invoked when the response ends or the request fails. An upgrade
+  // has no response body, so it stops counting when its handshake is answered.
+  #trackInflight (serverId: string): () => void {
+    // Nobody reads the counters without the hook
+    if (!this.#selectTarget) {
+      return noop
+    }
+
+    const load = this.#getLoad(serverId)
+    let inflight = true
+    load.inflight++
+
+    return () => {
+      if (inflight) {
+        inflight = false
+        load.inflight--
+      }
+    }
   }
 
   async #dispatchViaMessagePort (
@@ -504,96 +762,107 @@ export class Interceptor {
     context: Record<PropertyKey, unknown>,
     handler: DispatchHandler
   ): Promise<void> {
-    const peer = await this.#ensurePeerMessagePort(server)
-    const current = this.#currentServer(server, server.origin)
-    if (!current || current.mode !== 'thread') {
-      const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context)
-      if (!replacement) {
-        throw new NoAvailableTargetError(server.origin)
-      }
-      if (replacement.mode === 'tcp') {
-        throw new TargetChangedError('Mesh target changed from thread to TCP during dispatch.')
-      }
-      return this.#dispatchViaMessagePort(replacement, url, request, context, handler)
-    }
-    const id = this.#requestId()
-    const { promise: responsePromise, resolve, reject } = Promise.withResolvers<void>()
-
-    const pending: PendingRequest = {
-      request,
-      handler,
-      context,
-      controller: {
-        aborted: false,
-        paused: false,
-        reason: null as Error | null,
-        abort (reason: Error) {
-          this.aborted = true
-          this.reason = reason
-          pending.abortResponse?.(reason)
-        },
-        pause () {
-          this.paused = true
-          pending.pauseResponse?.()
-        },
-        resume () {
-          this.paused = false
-          pending.resumeResponse?.()
-        }
-      },
-      resolve,
-      reject,
-      onMessage: AsyncResource.bind((value: unknown) => this.#handlePeerMessage(pending, value))
-    }
-    peer.pending.set(id, pending)
-
-    let responseTimeout: ReturnType<typeof setTimeout> | null = null
-    if (this.#connectTimeout > 0) {
-      responseTimeout = setTimeout(() => {
-        peer.pending.delete(id)
-        pending.reject(new ConnectTimeoutError(`Timeout while waiting for response from ${server.serverId}.`))
-      }, this.#connectTimeout)
-    }
-    responseTimeout?.unref()
-
-    const message: RequestMessage = {
-      type: Message.REQUEST,
-      id,
-      dispatchIndex: ++peer.lastDispatchIndex,
-      meshId: this.#options.meshId,
-      interceptorId: this.interceptorId,
-      origin: server.origin,
-      path: url.pathname + url.search,
-      method: request.method,
-      headers: request.headers as Record<string, string | string[] | number | undefined>
-    }
-    const transferList: MessagePort[] = []
-
-    if (request.body) {
-      if (isStreamBody(request.body)) {
-        const transferable = MessagePortWritable.asTransferable(request.body)
-        message.bodyPort = transferable.port
-        transferList.push(...transferable.transferList)
-      } else {
-        message.body = request.body as RequestMessage['body']
-      }
-    }
-
-    if ((request as any).query !== undefined) {
-      message.query = (request as any).query
-    }
-
+    this.#pendingDispatches++
+    this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
     try {
-      handler.onRequestStart?.(pending.controller as any, {})
-      peer.port.postMessage(message, transferList)
-      await responsePromise
-    } catch (error) {
-      peer.pending.delete(id)
-      throw error
-    } finally {
-      if (responseTimeout !== null) {
-        clearTimeout(responseTimeout)
+      const peer = await this.#ensurePeerMessagePort(server)
+      const current = this.#currentServer(server, server.origin)
+      if (!current || current.mode !== 'thread') {
+        const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context)
+        if (!replacement) {
+          throw new NoAvailableTargetError(server.origin)
+        }
+        if (replacement.mode === 'tcp') {
+          throw new TargetChangedError('Mesh target changed from thread to TCP during dispatch.')
+        }
+        return this.#dispatchViaMessagePort(replacement, url, request, context, handler)
       }
+      const id = this.#requestId()
+      const { promise: responsePromise, resolve, reject } = Promise.withResolvers<void>()
+
+      const pending: PendingRequest = {
+        request,
+        handler,
+        context,
+        controller: {
+          aborted: false,
+          paused: false,
+          reason: null as Error | null,
+          abort (reason: Error) {
+            this.aborted = true
+            this.reason = reason
+            pending.abortResponse?.(reason)
+          },
+          pause () {
+            this.paused = true
+            pending.pauseResponse?.()
+          },
+          resume () {
+            this.paused = false
+            pending.resumeResponse?.()
+          }
+        },
+        resolve,
+        reject,
+        onMessage: AsyncResource.bind((value: unknown) => this.#handlePeerMessage(pending, value))
+      }
+      peer.pending.set(id, pending)
+
+      let responseTimeout: ReturnType<typeof setTimeout> | null = null
+      if (this.#connectTimeout > 0) {
+        responseTimeout = setTimeout(() => {
+          peer.pending.delete(id)
+          pending.reject(new ConnectTimeoutError(`Timeout while waiting for response from ${server.serverId}.`))
+        }, this.#connectTimeout)
+      }
+      responseTimeout?.unref()
+
+      const message: RequestMessage = {
+        type: Message.REQUEST,
+        id,
+        dispatchIndex: ++peer.lastDispatchIndex,
+        meshId: this.#options.meshId,
+        interceptorId: this.interceptorId,
+        origin: server.origin,
+        path: url.pathname + url.search,
+        method: request.method,
+        headers: request.headers as Record<string, string | string[] | number | undefined>
+      }
+      const transferList: (MessagePort | ArrayBuffer)[] = []
+
+      if (request.body) {
+        if (isStreamBody(request.body)) {
+          const transferable = MessagePortWritable.asTransferable(request.body)
+          message.bodyPort = transferable.port
+          transferList.push(...transferable.transferList)
+        } else if (request.body instanceof Uint8Array) {
+          message.body = packBody([request.body], transferList)
+        } else {
+          message.body = request.body as RequestMessage['body']
+        }
+      }
+
+      if ((request as any).query !== undefined) {
+        message.query = (request as any).query
+      }
+
+      try {
+        handler.onRequestStart?.(pending.controller as any, {})
+        peer.port.postMessage(message, transferList)
+        await responsePromise
+      } catch (error) {
+        peer.pending.delete(id)
+        throw error
+      } finally {
+        if (responseTimeout !== null) {
+          clearTimeout(responseTimeout)
+        }
+      }
+    } finally {
+      untrack()
+      this.#pendingDispatches--
+      this.#updateRef()
     }
   }
 
@@ -604,269 +873,281 @@ export class Interceptor {
     context: Record<PropertyKey, unknown>,
     handler: DispatchHandler
   ): Promise<void> {
-    const selected = this.#currentServer(server, server.origin, true)
-    if (!selected || selected.mode !== 'thread') {
-      const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context, true)
-      if (!replacement || replacement.mode !== 'thread') {
-        throw new NoAvailableTargetError(server.origin)
-      }
-      return this.#dispatchUpgradeViaMessagePort(replacement, url, request, context, handler)
-    }
-
-    const peer = await this.#ensurePeerMessagePort(server)
-    const current = this.#currentServer(server, server.origin, true)
-    if (!current || current.mode !== 'thread') {
-      const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context, true)
-      if (!replacement || replacement.mode !== 'thread') {
-        throw new NoAvailableTargetError(server.origin)
-      }
-      return this.#dispatchUpgradeViaMessagePort(replacement, url, request, context, handler)
-    }
-    const id = this.#requestId()
-    const channel = new MessageChannel()
-    const { promise, resolve, reject } = Promise.withResolvers<void>()
-
-    const controller: UpgradeController = {
-      aborted: false,
-      paused: false,
-      reason: null,
-      rawHeaders: null,
-      abort (reason: Error) {
-        this.aborted = true
-        this.reason = reason
-      },
-      pause () {
-        this.paused = true
-      },
-      resume () {
-        this.paused = false
-      }
-    }
-
-    const parser = new HttpResponseHeadParser()
-    let head: ParsedResponseHead | null = null
-    let replaying = false
-    let settled = false
-    let responseTimeout: ReturnType<typeof setTimeout> | null = null
-
-    const upgradeDiagnostics = {
-      meshId: this.#options.meshId,
-      origin: server.origin,
-      interceptorId: this.interceptorId,
-      serverId: server.serverId,
-      method: request.method,
-      path: url.pathname + url.search
-    }
-
-    const finish = (error?: Error): void => {
-      if (settled) {
-        return
+    this.#pendingDispatches++
+    this.#updateRef()
+    const untrack = this.#trackInflight(server.serverId)
+    try {
+      const selected = this.#currentServer(server, server.origin, true)
+      if (!selected || selected.mode !== 'thread') {
+        const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context, true)
+        if (!replacement || replacement.mode !== 'thread') {
+          throw new NoAvailableTargetError(server.origin)
+        }
+        return this.#dispatchUpgradeViaMessagePort(replacement, url, request, context, handler)
       }
 
-      settled = true
-      peer.pending.delete(id)
+      const peer = await this.#ensurePeerMessagePort(server)
+      const current = this.#currentServer(server, server.origin, true)
+      if (!current || current.mode !== 'thread') {
+        const replacement = this.#selectServer(server.origin, this.#mesh?.origins[server.origin]?.servers ?? [], request, context, true)
+        if (!replacement || replacement.mode !== 'thread') {
+          throw new NoAvailableTargetError(server.origin)
+        }
+        return this.#dispatchUpgradeViaMessagePort(replacement, url, request, context, handler)
+      }
+      const id = this.#requestId()
+      const channel = new MessageChannel()
+      const { promise, resolve, reject } = Promise.withResolvers<void>()
 
-      if (responseTimeout !== null) {
-        clearTimeout(responseTimeout)
+      const controller: UpgradeController = {
+        aborted: false,
+        paused: false,
+        reason: null,
+        rawHeaders: null,
+        abort (reason: Error) {
+          this.aborted = true
+          this.reason = reason
+        },
+        pause () {
+          this.paused = true
+        },
+        resume () {
+          this.paused = false
+        }
       }
 
-      if (error) {
+      const parser = new HttpResponseHeadParser()
+      let head: ParsedResponseHead | null = null
+      let replaying = false
+      let settled = false
+      let responseTimeout: ReturnType<typeof setTimeout> | null = null
+
+      const upgradeDiagnostics = {
+        meshId: this.#options.meshId,
+        origin: server.origin,
+        interceptorId: this.interceptorId,
+        serverId: server.serverId,
+        method: request.method,
+        path: url.pathname + url.search
+      }
+
+      const finish = (error?: Error): void => {
+        if (settled) {
+          return
+        }
+
+        settled = true
+        peer.pending.delete(id)
+
+        if (responseTimeout !== null) {
+          clearTimeout(responseTimeout)
+        }
+
+        if (error) {
+          channel.port1.close()
+          reject(error)
+        } else {
+          resolve()
+        }
+      }
+
+      const endReplay = (): void => {
+        try {
+          handler.onResponseEnd?.(controller as any, {})
+        } catch (error) {
+          finish(error as Error)
+          return
+        }
+
+        runHooks(this.#hooks.onResponseEnd, request, { statusCode: head?.statusCode }, context)
         channel.port1.close()
-        reject(error)
-      } else {
-        resolve()
-      }
-    }
-
-    const endReplay = (): void => {
-      try {
-        handler.onResponseEnd?.(controller as any, {})
-      } catch (error) {
-        finish(error as Error)
-        return
+        finish()
       }
 
-      runHooks(this.#hooks.onResponseEnd, request, { statusCode: head?.statusCode }, context)
-      channel.port1.close()
-      finish()
-    }
+      const onPortClose = (): void => {
+        if (settled) {
+          return
+        }
 
-    const onPortClose = (): void => {
-      if (settled) {
-        return
-      }
-
-      if (replaying) {
+        if (replaying) {
         // Connection-close terminated response body.
-        endReplay()
-      } else {
-        finish(new Error('connection closed before response head'))
-      }
-    }
-
-    const establish = (parsedHead: ParsedResponseHead, remainingChunks: unknown[]): void => {
-      channel.port1.off('message', onPortMessage)
-      channel.port1.off('close', onPortClose)
-
-      const socket = new MessagePortDuplex({ port: channel.port1 })
-
-      if (parsedHead.rest.length > 0) {
-        socket.push(parsedHead.rest)
-      }
-
-      for (const chunk of remainingChunks) {
-        socket.push(toBufferChunk(chunk))
-      }
-
-      peer.tunnels.add(socket)
-      socket.on('close', () => {
-        peer.tunnels.delete(socket)
-
-        if (channels.upgradeClosed.hasSubscribers) {
-          channels.upgradeClosed.publish({ ...upgradeDiagnostics })
+          endReplay()
+        } else {
+          finish(new Error('connection closed before response head'))
         }
-      })
-
-      if (channels.upgradeEstablished.hasSubscribers) {
-        channels.upgradeEstablished.publish({ ...upgradeDiagnostics, statusCode: parsedHead.statusCode })
       }
 
-      controller.rawHeaders = parsedHead.rawHeaders
-      runHooks(this.#hooks.onResponse, request, parsedHead, context)
-      handler.onRequestUpgrade?.(controller as any, parsedHead.statusCode, parsedHead.headers as any, socket)
-      finish()
-    }
+      const establish = (parsedHead: ParsedResponseHead, remainingChunks: unknown[]): void => {
+        channel.port1.off('message', onPortMessage)
+        channel.port1.off('close', onPortClose)
 
-    const onPortMessage = (control: { chunks?: unknown[]; fin?: boolean; err?: Error }): void => {
-      if (settled) {
-        return
+        const socket = new MessagePortDuplex({ port: channel.port1 })
+
+        if (parsedHead.rest.length > 0) {
+          socket.push(parsedHead.rest)
+        }
+
+        for (const chunk of remainingChunks) {
+          socket.push(toBufferChunk(chunk))
+        }
+
+        peer.tunnels.add(socket)
+        socket.on('close', () => {
+          peer.tunnels.delete(socket)
+
+          if (channels.upgradeClosed.hasSubscribers) {
+            channels.upgradeClosed.publish({ ...upgradeDiagnostics })
+          }
+        })
+
+        if (channels.upgradeEstablished.hasSubscribers) {
+          channels.upgradeEstablished.publish({ ...upgradeDiagnostics, statusCode: parsedHead.statusCode })
+        }
+
+        controller.rawHeaders = parsedHead.rawHeaders
+        runHooks(this.#hooks.onResponse, request, parsedHead, context)
+        handler.onRequestUpgrade?.(controller as any, parsedHead.statusCode, parsedHead.headers as any, socket)
+        finish()
       }
 
-      try {
-        if (control.err) {
-          finish(control.err)
+      const onPortMessage = (control: { chunks?: unknown[]; fin?: boolean; err?: Error }): void => {
+        if (settled) {
           return
         }
 
-        if (control.fin) {
-          if (replaying) {
-            endReplay()
-          } else {
-            finish(new Error('connection closed before response head'))
-          }
-          return
-        }
-
-        if (!Array.isArray(control.chunks)) {
-          return
-        }
-
-        for (let i = 0; i < control.chunks.length; i++) {
-          const raw = toBufferChunk(control.chunks[i])
-          const buffer = typeof raw === 'string' ? Buffer.from(raw) : raw
-
-          if (replaying) {
-            handler.onResponseData?.(controller as any, buffer)
-            continue
-          }
-
-          head = parser.feed(buffer)
-
-          if (!head) {
-            continue
-          }
-
-          if (responseTimeout !== null) {
-            clearTimeout(responseTimeout)
-            responseTimeout = null
-          }
-
-          peer.pending.delete(id)
-
-          if (head.statusCode === 101) {
-            establish(head, control.chunks.slice(i + 1))
+        try {
+          if (control.err) {
+            finish(control.err)
             return
           }
 
-          // Non-101 handshake rejection: replay it as a regular HTTP
-          // response so it surfaces exactly like a network response would.
-          replaying = true
-
-          if (channels.upgradeRejected.hasSubscribers) {
-            channels.upgradeRejected.publish({ ...upgradeDiagnostics, statusCode: head.statusCode })
+          if (control.fin) {
+            if (replaying) {
+              endReplay()
+            } else {
+              finish(new Error('connection closed before response head'))
+            }
+            return
           }
 
-          runHooks(this.#hooks.onResponse, request, head, context)
-          handler.onResponseStart?.(controller as any, head.statusCode, head.headers as any, head.statusMessage)
-
-          if (head.rest.length > 0) {
-            handler.onResponseData?.(controller as any, Buffer.from(head.rest))
+          if (!Array.isArray(control.chunks)) {
+            return
           }
+
+          for (let i = 0; i < control.chunks.length; i++) {
+            const raw = toBufferChunk(control.chunks[i])
+            const buffer = typeof raw === 'string' ? Buffer.from(raw) : raw
+
+            if (replaying) {
+              handler.onResponseData?.(controller as any, buffer)
+              continue
+            }
+
+            head = parser.feed(buffer)
+
+            if (!head) {
+              continue
+            }
+
+            controller.rawHeaders = head.rawHeaders
+
+            if (responseTimeout !== null) {
+              clearTimeout(responseTimeout)
+              responseTimeout = null
+            }
+
+            peer.pending.delete(id)
+            untrack()
+
+            if (head.statusCode === 101) {
+              establish(head, control.chunks.slice(i + 1))
+              return
+            }
+
+            // Non-101 handshake rejection: replay it as a regular HTTP
+            // response so it surfaces exactly like a network response would.
+            replaying = true
+
+            if (channels.upgradeRejected.hasSubscribers) {
+              channels.upgradeRejected.publish({ ...upgradeDiagnostics, statusCode: head.statusCode })
+            }
+
+            runHooks(this.#hooks.onResponse, request, head, context)
+            handler.onResponseStart?.(controller as any, head.statusCode, head.headers as any, head.statusMessage)
+
+            if (head.rest.length > 0) {
+              handler.onResponseData?.(controller as any, Buffer.from(head.rest))
+            }
+          }
+
+          // Grant write credit so the server keeps sending head or body bytes.
+          channel.port1.postMessage({ more: true })
+        } catch (error) {
+          finish(error as Error)
         }
-
-        // Grant write credit so the server keeps sending head or body bytes.
-        channel.port1.postMessage({ more: true })
-      } catch (error) {
-        finish(error as Error)
       }
+
+      channel.port1.on('message', onPortMessage)
+      channel.port1.on('close', onPortClose)
+
+      peer.pending.set(id, {
+        request,
+        handler,
+        context,
+        controller,
+        resolve: () => finish(),
+        reject: (error: Error) => finish(error),
+        onMessage: AsyncResource.bind((value: unknown) => {
+          const message = value as { type?: string }
+
+          if (message.type === Message.ERROR) {
+            finish((value as ErrorMessage).error)
+          }
+        })
+      } as unknown as PendingRequest)
+
+      if (this.#connectTimeout > 0) {
+        responseTimeout = setTimeout(() => {
+          finish(new ConnectTimeoutError(`Timeout while waiting for upgrade from ${server.serverId}.`))
+        }, this.#connectTimeout)
+        responseTimeout.unref()
+      }
+
+      const message: UpgradeMessage = {
+        type: Message.UPGRADE,
+        id,
+        dispatchIndex: ++peer.lastDispatchIndex,
+        meshId: this.#options.meshId,
+        interceptorId: this.interceptorId,
+        origin: server.origin,
+        path: url.pathname + url.search,
+        method: request.method,
+        protocol: typeof request.upgrade === 'string' ? request.upgrade : 'websocket',
+        headers: request.headers as Record<string, string | string[] | number | undefined>,
+        socketPort: channel.port2
+      }
+
+      if (channels.upgradeStart.hasSubscribers) {
+        channels.upgradeStart.publish({ ...upgradeDiagnostics })
+      }
+
+      handler.onRequestStart?.(controller as any, {})
+      peer.port.postMessage(message, [channel.port2])
+      await promise
+    } finally {
+      untrack()
+      this.#pendingDispatches--
+      this.#updateRef()
     }
-
-    channel.port1.on('message', onPortMessage)
-    channel.port1.on('close', onPortClose)
-
-    peer.pending.set(id, {
-      request,
-      handler,
-      context,
-      controller,
-      resolve: () => finish(),
-      reject: (error: Error) => finish(error),
-      onMessage: AsyncResource.bind((value: unknown) => {
-        const message = value as { type?: string }
-
-        if (message.type === Message.ERROR) {
-          finish((value as ErrorMessage).error)
-        }
-      })
-    } as unknown as PendingRequest)
-
-    if (this.#connectTimeout > 0) {
-      responseTimeout = setTimeout(() => {
-        finish(new ConnectTimeoutError(`Timeout while waiting for upgrade from ${server.serverId}.`))
-      }, this.#connectTimeout)
-      responseTimeout.unref()
-    }
-
-    const message: UpgradeMessage = {
-      type: Message.UPGRADE,
-      id,
-      dispatchIndex: ++peer.lastDispatchIndex,
-      meshId: this.#options.meshId,
-      interceptorId: this.interceptorId,
-      origin: server.origin,
-      path: url.pathname + url.search,
-      method: request.method,
-      protocol: typeof request.upgrade === 'string' ? request.upgrade : 'websocket',
-      headers: request.headers as Record<string, string | string[] | number | undefined>,
-      socketPort: channel.port2
-    }
-
-    if (channels.upgradeStart.hasSubscribers) {
-      channels.upgradeStart.publish({ ...upgradeDiagnostics })
-    }
-
-    handler.onRequestStart?.(controller as any, {})
-    peer.port.postMessage(message, [channel.port2])
-    await promise
   }
 
   /**
    * A node:http Agent that routes HTTP upgrade requests for mesh domains
    * through the mesh. This makes node:http-based WebSocket clients — most
    * notably the ws package, and therefore @fastify/http-proxy's WebSocket
-   * proxying via wsClientOptions — work against mesh targets. Non-mesh
-   * hosts fall back to a real TCP connection, so the agent is safe to use
-   * for mixed upstreams.
+   * proxying via wsClientOptions — work against mesh targets. Hosts outside
+   * the configured domain fall back to a real TCP connection, so the agent
+   * is safe to use for mixed upstreams.
    */
   createUpgradeAgent (): HttpAgent {
     const agent = new HttpAgent({ keepAlive: false })
@@ -895,7 +1176,7 @@ export class Interceptor {
     const key = normalizeOrigin(hostname)
 
     if (!this.#mesh?.origins[key]) {
-      return null
+      throw new NoAvailableTargetError(key)
     }
 
     const channel = new MessageChannel()
@@ -987,12 +1268,21 @@ export class Interceptor {
       return
     }
 
+    const untrack = this.#trackInflight(server.serverId)
+
     if (server.mode === 'tcp') {
-      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest)
+      this.#spliceAgentUpgradeToTcp(port, server.address, head, rest, untrack)
       return
     }
 
-    const peer = await this.#ensurePeerMessagePort(server)
+    let peer: Peer
+    try {
+      peer = await this.#ensurePeerMessagePort(server)
+    } catch (error) {
+      untrack()
+      throw error
+    }
+
     const id = this.#requestId()
 
     const upgradeDiagnostics = {
@@ -1015,6 +1305,7 @@ export class Interceptor {
 
     let responseTimeout: ReturnType<typeof setTimeout> | null = null
     const settle = (): void => {
+      untrack()
       peer.pending.delete(id)
 
       if (responseTimeout !== null) {
@@ -1085,13 +1376,21 @@ export class Interceptor {
     peer.port.postMessage(message, [port])
   }
 
-  #spliceAgentUpgradeToTcp (port: MessagePort, address: string, head: ParsedRequestHead, rest: Buffer): void {
+  #spliceAgentUpgradeToTcp (
+    port: MessagePort,
+    address: string,
+    head: ParsedRequestHead,
+    rest: Buffer,
+    untrack: () => void
+  ): void {
     const url = new URL(address)
     const tcp = netConnect({ host: url.hostname, port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80) })
     const local = new MessagePortDuplex({ port })
 
     local.on('error', () => {})
     tcp.on('error', () => {})
+    tcp.once('data', untrack)
+    tcp.once('close', untrack)
     tcp.on('connect', () => {
       tcp.write(head.raw)
 
@@ -1159,9 +1458,13 @@ export class Interceptor {
       draining: false
     }
     this.#peers.set(key, peer)
+    // Track ports only on peer connection and close, not on individual requests.
+    // Retired peers can outlive their routing entry while existing requests finish.
+    this.#peerPorts.add(channel.port1)
 
     channel.port1.on('message', value => this.#onPeerMessage(peer, value))
     channel.port1.on('close', () => {
+      this.#peerPorts.delete(channel.port1)
       peer.closed = true
       if (this.#peers.get(key) === peer) {
         this.#peers.delete(key)
@@ -1184,6 +1487,7 @@ export class Interceptor {
       peer.tunnels.clear()
     })
     channel.port1.start()
+    this.#updateRef()
 
     const connectMessage: PeerConnectMessage = {
       type: Message.PEER_CONNECT,
@@ -1257,6 +1561,7 @@ export class Interceptor {
   }
 
   #handleResponse (pending: PendingRequest, response: ResponseMessage): void {
+    pending.controller.rawHeaders = toRawHeaders(response.headers)
     publishRequestHeaders(pending.request, response, pending.context)
     runHooks(this.#hooks.onResponse, pending.request, response, pending.context)
 
@@ -1297,11 +1602,15 @@ export class Interceptor {
         // Tear down the body stream: this notifies the sending side and
         // closes the port, so buffered data can be released.
         body.destroy(reason)
+
+        // The request is over, and no longer in flight. The body reports the error to the
+        // handler only later, and not at all without a reason, which would keep it pending.
+        pending.resolve()
       }
 
       body.on('data', chunk => {
         try {
-          pending.handler.onResponseData?.(pending.controller as any, Buffer.from(chunk))
+          pending.handler.onResponseData?.(pending.controller as any, toOwnedBuffer(chunk))
         } catch (error) {
           response.bodyPort?.close()
           this.#publishRequestError(pending.request, pending.context, error as Error)

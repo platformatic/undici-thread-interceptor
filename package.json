@@ -1,6 +1,6 @@
 {
   "name": "undici-thread-interceptor",
-  "version": "2.1.0",
+  "version": "2.3.1",
   "description": "An Undici interceptor that routes requests over a worker thread",
   "author": "Matteo Collina <hello@matteocollina.com>",
   "homepage": "https://github.com/platformatic/undici-thread-interceptor",
@@ -34,6 +34,7 @@
     "format": "prettier -w src test",
     "bench": "node bench/bench.ts",
     "bench:compare": "node bench/compare.ts",
+    "bench:stream": "node bench/stream.ts",
     "test": "c8 -c test/config/c8-local.json node --test --test-reporter=cleaner-spec-reporter 'test/*.test.ts' 'test/*/*.test.ts'",
     "test:ci": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-branches=90 --test-coverage-functions=90 --test-reporter=cleaner-spec-reporter 'test/*.test.ts' 'test/*/*.test.ts'",
     "ci": "npm run build && npm run lint && npm run test:ci"
@@ -42,14 +43,14 @@
     "@watchable/unpromise": "^1.0.2",
     "fastq": "^1.20.1",
     "hyperid": "^4.0.0",
-    "light-my-request": "^6.6.0",
+    "light-my-request": "^6.8.4",
     "undici": "^8.5.0"
   },
   "devDependencies": {
     "@fastify/http-proxy": "^11.6.0",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/core": "^2.8.0",
-    "@opentelemetry/instrumentation-undici": "^0.31.0",
+    "@opentelemetry/instrumentation-undici": "^0.32.0",
     "@opentelemetry/sdk-trace-base": "^2.8.0",
     "@platformatic/tsconfig": "^0.2.0",
     "@types/node": "^26.0.1",

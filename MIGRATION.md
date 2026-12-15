@@ -143,10 +143,10 @@ v2 separates interceptor suffix matching from server domain lookup.
 - Server domains must not include `http:`, `https:`, or `://`.
 - Domain matching is case-insensitive.
 - Requests outside the configured domain are delegated to the next Undici dispatcher.
-- Requests inside the domain but absent from the mesh are also delegated to Undici.
-- Requests for domains present in the mesh but without available targets fail with `NoAvailableTargetError`.
+- Requests inside the domain but absent from the mesh fail with `NoAvailableTargetError`.
+- Requests for domains present in the mesh but without available targets also fail with `NoAvailableTargetError`.
 
-This means DNS or the next dispatcher can still handle hosts that are not registered in the mesh.
+This makes the configured interceptor domain authoritative. DNS or the next dispatcher handles only hosts outside that domain.
 
 ## Target Availability
 
@@ -176,6 +176,18 @@ v2 uses round-robin target selection among available servers for a domain. The c
 
 If a selected target is denied by `allowTarget`, selection continues with the next available target. If all available targets are denied, the request fails with `NoAvailableTargetError`.
 
+The v1 `selectTarget(targets, hostname, opts)` hook is `selectTarget(req, targets, ctx)` in v2. The targets are the mesh servers, so they expose `serverId`, `metadata` and the other server properties in addition to `threadId` and `inflight`. As in v1, the first target is the round-robin choice and it is used when the hook does not return one of the targets.
+
+```js
+const interceptor = createInterceptor({
+  meshId: 'app',
+  domain: '.local',
+  selectTarget (req, targets) {
+    return targets.reduce((selected, target) => (target.inflight < selected.inflight ? target : selected))
+  }
+})
+```
+
 ## Access Control And Target Hooks
 
 v1 hook names and semantics are not preserved as aliases.
@@ -202,6 +214,7 @@ Interceptor hooks:
 
 - `onRequest(req, ctx)`
 - `allowTarget(req, target, ctx)`
+- `selectTarget(req, targets, ctx)`, a single function
 - `onResponse(req, res, ctx)`
 - `onResponseEnd(req, res, ctx)`
 - `onError(req, res, ctx, error)`
@@ -382,7 +395,7 @@ Public errors are:
 9. Convert server request hooks to notification-style `onRequest(req)`.
 10. Update custom Undici handlers to the Undici 8 lifecycle.
 11. Update imports and fixtures to ESM.
-12. Verify absent-domain delegation and no-target failures match your expectations.
+12. Verify outside-domain delegation and matching-domain no-target failures match your expectations.
 
 ## Example Migration
 

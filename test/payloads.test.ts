@@ -42,6 +42,33 @@ test('handles responses without explicit headers', async t => {
   strictEqual(await body.text(), 'text')
 })
 
+test('returns raw response headers', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'raw-response-headers')
+  await createWorkerServer(t, {
+    meshId,
+    coordinatorThreadId,
+    serverId: 'server-1',
+    domain: 'raw-response-headers.local'
+  })
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:raw-response-headers.local', 1)
+
+  const { headers, body } = await request('http://raw-response-headers.local/response-headers', {
+    dispatcher: agent,
+    responseHeaders: 'raw'
+  })
+
+  const rawHeaders = headers as unknown as string[]
+  const cookies: string[] = []
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i] === 'set-cookie') {
+      cookies.push(rawHeaders[i + 1])
+    }
+  }
+  deepStrictEqual(cookies, ['a=1', 'b=2'])
+  strictEqual(await body.text(), 'headers')
+})
+
 test('returns empty streamed responses', async t => {
   const { meshId, coordinatorThreadId } = await createMesh(t, 'empty-stream')
   await createWorkerServer(t, { meshId, coordinatorThreadId, serverId: 'server-1', domain: 'empty-stream.local' })
@@ -175,6 +202,33 @@ test('POST string body', async t => {
 
   strictEqual(statusCode, 200)
   deepStrictEqual(await body.json(), { hello: 'world' })
+})
+
+test('POST buffer body leaves the buffer of the caller usable', async t => {
+  const { meshId, coordinatorThreadId } = await createMesh(t, 'post-buffer')
+  await createWorkerServer(t, { meshId, coordinatorThreadId, serverId: 'server-1', domain: 'post-buffer.local' })
+  const { agent, interceptor } = await createAgent(t, meshId, coordinatorThreadId)
+  await waitForMeshServers(interceptor, 'http:post-buffer.local', 1)
+
+  const json = JSON.stringify({ hello: 'world' })
+  const pooled = Buffer.from(json)
+  const owned = Buffer.alloc(pooled.byteLength)
+  pooled.copy(owned)
+  const view = new Uint8Array(new ArrayBuffer(64), 8, pooled.byteLength)
+  view.set(pooled)
+
+  for (const payload of [pooled, owned, view]) {
+    const { statusCode, body } = await request('http://post-buffer.local/echo-body', {
+      dispatcher: agent,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload
+    })
+
+    strictEqual(statusCode, 200)
+    deepStrictEqual(await body.json(), { hello: 'world' })
+    strictEqual(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString(), json)
+  }
 })
 
 test('POST stream body', async t => {

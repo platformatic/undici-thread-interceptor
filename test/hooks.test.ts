@@ -23,6 +23,22 @@ test('validates interceptor hook options', () => {
   )
 })
 
+test('validates the selectTarget hook', () => {
+  throwsHook(
+    () => createInterceptor({ meshId: 'hooks-validation', selectTarget: 'nope' as any }),
+    'Expected a function, got string'
+  )
+  // Unlike the other hooks it cannot be a list
+  throwsHook(
+    () => createInterceptor({ meshId: 'hooks-validation', selectTarget: [() => {}] as any }),
+    'Expected a function, got object'
+  )
+  throwsHook(
+    () => createInterceptor({ meshId: 'hooks-validation', selectTarget: (async () => {}) as any }),
+    'Async hooks are not supported'
+  )
+})
+
 test('validates server hook options', () => {
   throwsHook(
     () =>
