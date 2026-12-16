@@ -48,10 +48,10 @@
   },
   "devDependencies": {
     "@fastify/http-proxy": "^11.6.0",
-    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/core": "^3.1.2",
-    "@opentelemetry/instrumentation-undici": "^0.32.0",
-    "@opentelemetry/sdk-trace-base": "^2.8.0",
+    "@opentelemetry/instrumentation-undici": "^0.36.1",
+    "@opentelemetry/sdk-trace": "^3.1.2",
     "@platformatic/tsconfig": "^0.2.0",
     "@types/node": "^26.0.1",
     "@types/ws": "^8.18.1",

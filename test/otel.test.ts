@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { SpanKind, propagation, trace } from '@opentelemetry/api'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici'
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace'
 import { Agent, request } from 'undici'
 
 import { createMesh, createWorkerServer, waitForMeshServers } from './helper.ts'
@@ -77,11 +77,11 @@ test('undici OTel instrumentation records request errors', async t => {
 
 function setupOtel (t: test.TestContext): {
   memoryExporter: InMemorySpanExporter
-  provider: BasicTracerProvider
+  provider: TracerProvider
   instrumentation: UndiciInstrumentation
 } {
   const memoryExporter = new InMemorySpanExporter()
-  const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(memoryExporter)] })
+  const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter: memoryExporter })] })
   trace.setGlobalTracerProvider(provider)
   const instrumentation = new UndiciInstrumentation()
   instrumentation.setTracerProvider(provider)
