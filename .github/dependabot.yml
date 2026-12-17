@@ -12,3 +12,6 @@ updates:
   - dependency-name: typescript
     versions:
     - ">=7"
+  - dependency-name: light-my-request
+    versions:
+    - ">=7"
