@@ -50,7 +50,7 @@
     "@fastify/http-proxy": "^11.6.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/core": "^3.1.2",
-    "@opentelemetry/instrumentation-undici": "^0.36.1",
+    "@opentelemetry/instrumentation-undici": "^0.37.0",
     "@opentelemetry/sdk-trace": "^3.1.2",
     "@platformatic/tsconfig": "^0.2.0",
     "@types/node": "^26.0.1",
